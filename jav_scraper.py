@@ -11,6 +11,16 @@ from urllib.parse import quote, urljoin
 import aiohttp
 
 try:
+    # curl_cffi impersonates a real browser's TLS/JA3 fingerprint, which is
+    # required to get past Cloudflare on JavDB/JavLibrary from the TrueNAS
+    # network. Plain aiohttp is fingerprinted and returns 403 "Just a moment".
+    from curl_cffi.requests import AsyncSession as _CurlAsyncSession
+    _HAS_CURL_CFFI = True
+except Exception:  # pragma: no cover - optional dependency / portable bundles
+    _CurlAsyncSession = None
+    _HAS_CURL_CFFI = False
+
+try:
     from config import (
         FANZA_BASE_URL, JAVBUS_BASE_URL, JAVDB_BASE_URL, JAVLIBRARY_BASE_URL,
         METADATA_SOURCE_ORDER,
@@ -22,10 +32,16 @@ except ImportError:  # Backward compatibility with older config.py in portable b
     JAVLIBRARY_BASE_URL = os.environ.get("JAVLIBRARY_BASE_URL", "https://www.javlibrary.com")
     METADATA_SOURCE_ORDER = os.environ.get("METADATA_SOURCE_ORDER", "javdb,javbus,javlibrary")
 
+# Browser impersonation profile used by curl_cffi to defeat Cloudflare.
+IMPERSONATE = os.environ.get("SCRAPER_IMPERSONATE", "chrome124")
+
 CODE_RE = re.compile(r"\b([A-Z]{2,8}-\d{2,5}|FC2-?PPV-?\d{5,8}|FC2-?\d{5,8})(CH)?(?![A-Z0-9])", re.I)
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
+    # JavBus otherwise redirects to /doc/driver-verify (age gate) and every
+    # lookup fails; these cookies satisfy the gate and are harmless elsewhere.
+    "Cookie": "age=verified; existmag=all",
 }
 
 
@@ -260,6 +276,9 @@ def parse_javdb_detail(page: str, code: str, url: str) -> dict:
     if title.upper().startswith(code.upper()):
         title = title[len(code):].strip(" -_") or title
     cover = (_first_group(r"<img[^>]+class=[\"'][^\"']*video-cover[^\"']*[\"'][^>]+src=[\"']([^\"']+)[\"']", page)
+             or _first_group(r"<img[^>]+src=[\"']([^\"']+)[\"'][^>]+class=[\"'][^\"']*video-cover[^\"']*[\"']", page)
+             or _first_group(r"<a[^>]+data-fancybox=[\"']gallery[\"'][^>]+href=[\"']([^\"']+\.jpg)[\"']", page)
+             or _first_group(r"class=[\"']column column-video-cover[\"'][^>]*>.*?href=[\"']([^\"']+\.jpg)[\"']", page)
              or _first_group(r"<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", page))
     def items(label: str) -> list[str]:
         block = _first_group(rf"<strong[^>]*>\s*{re.escape(label)}\s*:?\s*</strong>(.*?)</div>", page)
@@ -306,8 +325,21 @@ def parse_javlibrary_detail(page: str, code: str, url: str) -> dict:
     )
 
 
-async def _fetch_text(session: aiohttp.ClientSession, url: str, headers: dict | None = None) -> tuple[str, int]:
-    async with session.get(url, headers=headers or HEADERS, timeout=30) as resp:
+async def _fetch_text(session, url: str, headers: dict | None = None) -> tuple[str, int]:
+    """Fetch a URL as text.
+
+    When curl_cffi is available we use it with browser TLS/JA3 impersonation so
+    Cloudflare-protected sources (JavDB, JavLibrary) return real pages instead
+    of 403 challenge pages. The passed-in aiohttp `session` is used only as a
+    fallback when curl_cffi is not installed.
+    """
+    hdrs = headers or HEADERS
+    if _HAS_CURL_CFFI and isinstance(session, _CurlAsyncSession):
+        resp = await session.get(
+            url, headers=hdrs, impersonate=IMPERSONATE, timeout=30, allow_redirects=True
+        )
+        return resp.text, resp.status_code
+    async with session.get(url, headers=hdrs, timeout=30) as resp:
         text = await resp.text(errors="ignore")
         return text, resp.status
 
@@ -357,13 +389,25 @@ async def _fetch_javdb_metadata(session: aiohttp.ClientSession, code: str) -> di
     search_url = f"{base}/search?q={quote(code)}&f=all"
     page, status = await _fetch_text(session, search_url)
     if status == 200:
-        if code.replace("-", "").upper() in page.replace("-", "").upper() and "/v/" in page[:8000]:
-            for href, block in re.findall(r"<a\b[^>]+href=[\"']([^\"']*/v/[^\"']+)[\"'][^>]*>(.*?)</a>", page, re.S | re.I):
-                if code.replace("-", "").upper() in _strip_tags(block).replace("-", "").upper() or code.upper() in block.upper():
+        norm = code.replace("-", "").upper()
+        # Search page contains result cards; the first /v/ link on a search
+        # keyed by exact code is the correct movie. JavDB puts a lot of nav/
+        # markup before the results, so do NOT restrict the search to the top
+        # of the page (an earlier [:8000] slice caused valid hits to be missed).
+        links = re.findall(r"<a\b[^>]+href=[\"']([^\"']*/v/[^\"']+)[\"'][^>]*>(.*?)</a>", page, re.S | re.I)
+        if norm in page.replace("-", "").upper() and links:
+            # Prefer a card whose text explicitly contains the code.
+            for href, block in links:
+                if norm in _strip_tags(block).replace("-", "").upper() or code.upper() in block.upper():
                     detail_url = _abs_url(href, JAVDB_BASE_URL)
                     detail_page, detail_status = await _fetch_text(session, detail_url)
                     if detail_status == 200:
                         return parse_javdb_detail(detail_page, code, detail_url)
+            # Fallback: exact-code search returns the match first; take it.
+            detail_url = _abs_url(links[0][0], JAVDB_BASE_URL)
+            detail_page, detail_status = await _fetch_text(session, detail_url)
+            if detail_status == 200 and norm in detail_page.replace("-", "").upper():
+                return parse_javdb_detail(detail_page, code, detail_url)
         if "current-title" in page or "video-cover" in page:
             return parse_javdb_detail(page, code, search_url)
     raise ValueError("JavDB 未找到")
@@ -406,12 +450,20 @@ def metadata_source_order() -> list[str]:
 async def fetch_metadata(code: str) -> dict:
     code = code.upper()
     errors = []
-    async with aiohttp.ClientSession() as session:
-        for source in metadata_source_order():
-            try:
-                return await FETCHERS[source](session, code)
-            except Exception as exc:
-                errors.append(f"{source}: {exc}")
+    if _HAS_CURL_CFFI:
+        async with _CurlAsyncSession() as session:
+            for source in metadata_source_order():
+                try:
+                    return await FETCHERS[source](session, code)
+                except Exception as exc:
+                    errors.append(f"{source}: {exc}")
+    else:
+        async with aiohttp.ClientSession() as session:
+            for source in metadata_source_order():
+                try:
+                    return await FETCHERS[source](session, code)
+                except Exception as exc:
+                    errors.append(f"{source}: {exc}")
     raise ValueError(f"多数据源均未找到番号元数据: {code}; " + "; ".join(errors))
 
 def write_nfo(path: Path, meta: dict, video_filename: str) -> None:

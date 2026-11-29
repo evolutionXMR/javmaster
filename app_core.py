@@ -61,6 +61,8 @@ DEFAULT_SETTINGS = {
     "aria2_secret_set": False,
     "aria2_download_path": "/downloads",
     "scrape_output_path": "/downloads/JAV_Sorted",
+    "shows_output_path": "/shows",
+    "movies_output_path": "/movies",
     "scrape_remove_task_after_success": False,
     "jellyfin_enabled": False,
     "jellyfin_url": "",
@@ -83,12 +85,66 @@ async def load_json(path, default=None):
     return await asyncio.to_thread(_load)
 
 
+_RESOURCE_STATE_SAVE_LOCK = asyncio.Lock()
+
+
+def _merge_download_completion_notify(existing, incoming):
+    """Preserve completed-download notification state across concurrent writers.
+
+    Resource state is shared by code-resource updates, actress refreshes, Web
+    acknowledgement endpoints, and the download-completion scheduler. Some of
+    those jobs keep a long-lived copy of the state while they scrape remote
+    sites. Without merging, a later save from that stale copy can erase the
+    scheduler's freshly recorded `seen` keys, causing the same completed torrent
+    to be announced again on the next minute tick.
+    """
+    if not isinstance(existing, dict) or not isinstance(incoming, dict):
+        return incoming
+    old_clients = (((existing.get("download_completion_notify") or {}).get("clients")) or {})
+    if not old_clients:
+        return incoming
+    notify = incoming.setdefault("download_completion_notify", {})
+    clients = notify.setdefault("clients", {})
+    for client, old_state in old_clients.items():
+        if not isinstance(old_state, dict):
+            continue
+        new_state = clients.setdefault(client, {})
+        if old_state.get("initialized"):
+            new_state["initialized"] = True
+        if old_state.get("last_checked") and int(old_state.get("last_checked") or 0) > int(new_state.get("last_checked") or 0):
+            new_state["last_checked"] = old_state.get("last_checked")
+        seen = new_state.get("seen") if isinstance(new_state.get("seen"), dict) else {}
+        for key, ts in (old_state.get("seen") or {}).items():
+            try:
+                old_ts = int(ts or 0)
+                cur_ts = int(seen.get(key) or 0)
+            except Exception:
+                old_ts, cur_ts = 0, 0
+            if key not in seen or old_ts > cur_ts:
+                seen[key] = ts
+        if len(seen) > 500:
+            seen = dict(sorted(seen.items(), key=lambda kv: int(kv[1] or 0), reverse=True)[:500])
+        new_state["seen"] = seen
+    return incoming
+
+
 async def save_json(path, data):
-    def _save():
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
-    await asyncio.to_thread(_save)
+    async with _RESOURCE_STATE_SAVE_LOCK:
+        def _save():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            data_to_save = data
+            try:
+                if os.path.abspath(path) == os.path.abspath(RESOURCE_STATE_FILE) and isinstance(data, dict) and os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                    data_to_save = _merge_download_completion_notify(existing, data)
+            except Exception:
+                data_to_save = data
+            tmp_path = f"{path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data_to_save, f, ensure_ascii=False, indent=4)
+            os.replace(tmp_path, path)
+        await asyncio.to_thread(_save)
 
 
 def hash_web_password(password):
@@ -185,10 +241,12 @@ async def save_settings(payload):
         "code_search_enabled", "code_search_schedule_mode", "code_search_interval_hours", "code_search_daily_time",
         "actress_search_enabled", "actress_search_schedule_mode", "actress_search_interval_hours", "actress_search_daily_time",
         "download_client",
+        "gopeed_webui_url", "qbittorrent_webui_url", "aria2_webui_url",
         "gopeed_url", "gopeed_username", "gopeed_download_path",
         "qbittorrent_url", "qbittorrent_username", "qbittorrent_download_path",
         "aria2_url", "aria2_download_path",
         "scrape_output_path", "scrape_remove_task_after_success",
+        "shows_output_path", "movies_output_path",
         "download_completion_notify_enabled",
         "jellyfin_enabled", "jellyfin_url",
     }
@@ -364,7 +422,8 @@ async def jellyfin_connection_settings(include_secret=False, overrides=None):
 def jellyfin_headers(conn):
     headers = {"Accept": "application/json"}
     if conn.get("api_key"):
-        headers["X-Emby-Token"] = conn["api_key"]
+        # Jellyfin 12 no longer accepts X-Emby-Token for this API-key flow.
+        headers["Authorization"] = f'MediaBrowser Token="{conn["api_key"]}"'
     return headers
 
 
@@ -738,6 +797,49 @@ def aria2_task_name(t):
     return t.get("gid") or "未命名任务"
 
 
+# Deliberately limited: a generic ABC-123 (or a codec) is not JAV evidence.
+# Unrecognized studios stay unknown unless the downloader explicitly labels JAV.
+_JAV_TASK_PREFIXES = frozenset('ABF ABP ACHJ ADN ATID BDA DASS DLDSS FSDSS IPX IPZZ JUFE JUQ JUR MIDA MIDE MIDV MIFD MMUS NGOD PASN PPPE PRWF ROYD SDDE SDJS SONE SORA SNIS SNOS SSIS SSNI SSRE START STARS WAAA WAWA'.split())
+
+
+def classify_task_media(task, client):
+    """Read-only, conservative task classification shared by UI and scrape guard.
+
+    Explicit category/tag labels win; conflicting labels fail closed. Naming
+    hints distinguish ordinary media before checking a bounded studio allowlist.
+    No URLs, arbitrary directory names, or generic letter-number codes are trusted.
+    """
+    labels = []
+    for key in ('category', 'tags'):
+        value = task.get(key) or []
+        values = value if isinstance(value, (list, tuple, set)) else [value]
+        for item in values:
+            labels.extend(re.split(r'[,;\s/]+', str(item).lower()))
+    jav_label = bool(set(labels) & {'jav', '日本成人', '日本av'})
+    ordinary_label = bool(set(labels) & {'tv', 'movies', 'movie', 'tv-sonarr', 'sonarr', 'radarr', '电视剧', '电影', '剧集', '动漫', 'anime'})
+    if client == 'aria2':
+        name = aria2_task_name(task)
+    else:
+        meta = task.get('meta') or {}
+        name = task.get('name') or ((meta.get('res') or {}).get('name') if isinstance(meta, dict) else '') or ''
+    name = str(name).upper()
+    if jav_label and ordinary_label:
+        kind, reason = 'unknown', '下载器分类/标签冲突'
+    elif ordinary_label:
+        kind, reason = 'tv_movie', '下载器影视分类/标签'
+    elif jav_label:
+        kind, reason = 'jav', '下载器明确 JAV 分类/标签'
+    elif re.search(r'(?<![A-Z0-9])S\d{1,2}(?:E\d{1,3})?(?![A-Z0-9])|(?<![A-Z0-9])\d{1,2}X\d{2}(?!\d)|第\s*\d+\s*[季集]', name):
+        kind, reason = 'tv_movie', '季/集命名'
+    elif re.search(r'(?<![A-Z0-9])(?:19\d{2}|20\d{2})(?![A-Z0-9])', name):
+        kind, reason = 'tv_movie', '影视年份命名（推断）'
+    elif any(m.group(1) in _JAV_TASK_PREFIXES for m in re.finditer(r'(?<![A-Z0-9])([A-Z]{2,6})[- ]?\d{3,5}(?:CH|[CU])?(?![A-Z0-9])', name)) or re.search(r'(?<![A-Z0-9])FC2[-_ ]?(?:PPV[-_ ]?)?\d{5,9}(?![A-Z0-9])', name):
+        kind, reason = 'jav', '已知 JAV 番号前缀'
+    else:
+        kind, reason = 'unknown', '没有足够的分类证据'
+    return {'media_type': kind, 'media_type_reason': reason, 'jav_scrape_eligible': kind == 'jav'}
+
+
 async def task_display_rows(status="running", download_client=None):
     client = await selected_download_client(download_client)
     tasks = await list_tasks(status, client)
@@ -760,6 +862,8 @@ async def task_display_rows(status="running", download_client=None):
         elif client == "aria2":
             total = int(t.get("totalLength") or 0); downloaded = int(t.get("completedLength") or 0); pct = round(downloaded / total * 100, 1) if total else 0; name = aria2_task_name(t)
             rows.append({"id": t.get("gid"), "name": name, "short_name": name[:120], "status": t.get("status") or status, "progress": pct, "progress_text": f"{pct}% ({format_size(downloaded)} / {format_size(total)})", "download_speed_text": format_size(t.get("downloadSpeed", 0)) + "/s", "upload_speed_text": format_size(t.get("uploadSpeed", 0)) + "/s", "downloaded_text": format_size(downloaded), "total_size_text": format_size(total), "active_peers": t.get("connections", 0) or 0, "total_peers": t.get("numSeeders", 0) or 0, "client": client})
+        if client in {'gopeed', 'qbittorrent', 'aria2'}:
+            rows[-1].update(classify_task_media(detail if client == 'gopeed' else t, client))
     return rows
 
 
@@ -1028,6 +1132,9 @@ async def scrape_completed_task(task_id, output_path=None):
     settings = await get_settings()
     output_path = _safe_download_path(output_path or settings.get('scrape_output_path') or '/downloads/JAV_Sorted', allow_sorted=True)
     client, detail = await _task_detail_for_scrape(task_id)
+    classification = classify_task_media(detail, client)
+    if not classification['jav_scrape_eligible']:
+        raise ValueError('仅允许刮削已识别的 JAV 任务；普通影视或未知类型已拒绝：' + classification['media_type_reason'])
     folder_candidates = []
     if client == 'gopeed':
         media_candidates = _media_candidates_from_gopeed(detail)
@@ -1298,26 +1405,54 @@ async def mark_home_updates_seen():
     return {"cleared": code_updates + actress_updates, "code_updates": code_updates, "actress_updates": actress_updates}
 
 
-async def mark_actress_updates_seen():
+def _normalize_actress_seen_name(value):
+    return re.sub(r"\s+", "", str(value or "")).lower()
+
+
+def _same_actress_name(a, b):
+    return _normalize_actress_seen_name(a) == _normalize_actress_seen_name(b)
+
+
+async def mark_actress_updates_seen(name: str | None = None):
+    """Clear actress update badges.
+
+    When ``name`` is provided, only clear that actress; this keeps other
+    actresses' unread update prompts visible after opening one actress detail
+    page. Omitting ``name`` preserves the legacy bulk-clear behavior for any
+    old clients that still call the endpoint without a payload.
+    """
     items = await get_actress_watchlist()
     cleared_items = 0
     now = int(time.time())
+    save_items = False
     for item in items:
+        if name and not _same_actress_name(item.get("name"), name):
+            continue
         if item.get("has_new_work"):
             cleared_items += 1
-        item.pop("has_new_work", None)
-        item.pop("new_work_title", None)
-        item.pop("new_work_date", None)
-        item.pop("new_work_ts", None)
-    if cleared_items:
+        for key in ("has_new_work", "new_work_title", "new_work_date", "new_work_ts"):
+            if key in item:
+                item.pop(key, None)
+                save_items = True
+    if save_items:
         await save_actress_watchlist(items)
+
     state = await get_resource_state()
-    actress_updates = len(state.get("actress_updates", []))
-    if actress_updates:
-        state["actress_updates"] = []
-        state["actress_updates_seen_at"] = now
-        await save_json(RESOURCE_STATE_FILE, state)
-    return {"cleared": cleared_items + actress_updates, "actresses": cleared_items, "actress_updates": actress_updates}
+    updates = state.get("actress_updates", [])
+    if name:
+        remaining = [u for u in updates if not _same_actress_name(u.get("name") if isinstance(u, dict) else None, name)]
+        actress_updates = len(updates) - len(remaining)
+        if actress_updates:
+            state["actress_updates"] = remaining
+            state["actress_updates_seen_at"] = now
+            await save_json(RESOURCE_STATE_FILE, state)
+    else:
+        actress_updates = len(updates)
+        if actress_updates:
+            state["actress_updates"] = []
+            state["actress_updates_seen_at"] = now
+            await save_json(RESOURCE_STATE_FILE, state)
+    return {"cleared": cleared_items + actress_updates, "actresses": cleared_items, "actress_updates": actress_updates, "name": name}
 
 
 SYDNEY_TZ = ZoneInfo("Australia/Sydney")

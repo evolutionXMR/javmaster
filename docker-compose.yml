@@ -14,3 +14,5 @@ services:
     volumes:
       - ${DATA_DIR_HOST:-./data}:/app/data
       - ${DOWNLOADS_HOST:-./downloads}:/downloads
+      - ${SHOWS_HOST:-./shows}:/shows
+      - ${MOVIES_HOST:-./movies}:/movies

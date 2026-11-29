@@ -145,6 +145,18 @@ NFO 关键字段示例：
 <tag>中文字幕</tag>
 ```
 
+### 普通电影 / 电视剧刮削
+
+下载完成列表中的普通影视使用独立的 **影视刮削** 按钮，不会调用 JAV 刮削器。流程为：搜索片名（可修改类型/年份）→ 选择正确作品 → 预览目标路径和分集列表 → 确认刮削。
+
+- 元数据复用已配置的 Jellyfin 的 TheMovieDb 搜索，生成电影/剧集 NFO、海报和季集信息；无需另填 TMDB Key。若 Jellyfin 库中已有分集资料，会按剧集 provider ID 合并不同季的标题/简介。库外分集先写入季集号，后续由 Jellyfin 补全。
+- 默认电影输出为 `/movies/片名 (年份) [tmdbid-ID]/`，电视剧为 `/shows/剧名 (年份) [tmdbid-ID]/Season 01/`；同一剧集不同下载任务/不同季使用同一个剧名目录。
+- Compose 通过 `MOVIES_HOST`、`SHOWS_HOST` 挂载宿主机媒体库，分别映射 `/movies`、`/shows`；网页设置可选择相应挂载内已存在的子目录。默认下载器路径别名 `/film`、`/movie`、`/show` 分别对应这些挂载。
+- 只处理下载器明确列出的已完成任务文件，跳过样片，不受 JAV 的 4GB 门槛限制。无法确认季集号的特别篇、重复文件或冲突会停止并提示，不会猜测集数。
+- **移动整理，仅保留目标目录中的一份影片**：所有视频、字幕、NFO/封面完整校验后，才逐个移除对应源文件。同盘采用无覆盖移动，跨盘先复制校验再删除源文件；不覆盖已有视频或冲突元数据。清理仅删除已移动的明确文件及任务范围内的空目录，不碰 `.part`、未选中文件、样片等。文件删除阶段失败会保留已验证的目标并明确报告尚未删除的源文件，不会误报成功。
+- 移动前停止/确认下载器已停止，原路径不能继续做种；开启原有“刮削成功后移除任务”设置时，成功后仅删除下载器任务记录，不调用删除数据。否则记录保持停止状态，可手动清空。已有旧版刮削生成的副本不会自动回收。
+- 后台任务可在弹窗内查看结果；关闭弹窗不取消已启动操作。服务重启会清除内存中的搜索/预览和任务状态，需重新预览。
+
 ### Docker Compose 快速开始
 
 ```bash
@@ -361,6 +373,18 @@ Key NFO fields:
 <genre>中文字幕</genre>
 <tag>中文字幕</tag>
 ```
+
+### Ordinary movie / TV scraping
+
+Completed ordinary-media tasks have a separate **Media scrape** action, independent from the JAV scraper: search an editable title/type/year, select the correct match, preview paths/episodes, then explicitly confirm.
+
+- Reuses the configured Jellyfin server's TheMovieDb search for movie/show NFOs and posters; no separate TMDB key is required. Existing Jellyfin episode records are merged by series provider ID across seasons; otherwise season/episode NFOs are generated for later Jellyfin enrichment.
+- Movies default to `/movies/Title (Year) [tmdbid-ID]/`; TV defaults to `/shows/Series (Year) [tmdbid-ID]/Season 01/`. Different downloads/seasons of the same show share one series directory.
+- Set `MOVIES_HOST` and `SHOWS_HOST` in Compose's environment for host library mounts. Web settings can select existing subdirectories within `/movies` and `/shows`. Downloader aliases `/film`, `/movie`, and `/show` map to those mounts.
+- Only exact completed-task members are processed. Samples are skipped; no JAV 4GB minimum applies. Ambiguous episode numbering, duplicate outputs, or conflicts stop with an error rather than guessing.
+- **Move into the library, retaining only the organized media copy.** Verify every video/subtitle and metadata/poster before removing the corresponding source paths. Same-filesystem moves publish without clobbering; cross-filesystem moves copy and verify first. Never overwrite conflicts or remove `.part`, unselected, sample or unrelated files. Only scoped empty source directories are pruned. A cleanup-phase failure preserves verified outputs and explicitly reports remaining sources instead of claiming success.
+- Stop/verify the downloader before moving; the old path can no longer seed. The existing remove-task-after-scrape setting removes only the downloader record after success, never data. Otherwise the stopped record remains for manual clearing. No automatic deduplication of copies created by the old behavior.
+- Jobs run in the background; closing the dialog does not cancel them. Search/preview/job state is in memory; after a service restart, generate a fresh preview.
 
 ### Quick start with Docker Compose
 
