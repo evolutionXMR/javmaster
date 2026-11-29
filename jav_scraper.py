@@ -32,6 +32,11 @@ except ImportError:  # Backward compatibility with older config.py in portable b
     JAVLIBRARY_BASE_URL = os.environ.get("JAVLIBRARY_BASE_URL", "https://www.javlibrary.com")
     METADATA_SOURCE_ORDER = os.environ.get("METADATA_SOURCE_ORDER", "javdb,javbus,javlibrary")
 
+try:
+    from config import SCRAPE_SOURCE_ORDER
+except ImportError:  # Older config.py without a scraper-specific order.
+    SCRAPE_SOURCE_ORDER = os.environ.get("SCRAPE_SOURCE_ORDER") or METADATA_SOURCE_ORDER
+
 # Browser impersonation profile used by curl_cffi to defeat Cloudflare.
 IMPERSONATE = os.environ.get("SCRAPER_IMPERSONATE", "chrome124")
 
@@ -438,7 +443,7 @@ FETCHERS = {
 
 
 def metadata_source_order() -> list[str]:
-    raw = METADATA_SOURCE_ORDER or "javdb,javbus,javlibrary"
+    raw = SCRAPE_SOURCE_ORDER or "javdb,javbus,javlibrary"
     order = []
     for item in re.split(r"[,\s]+", raw.lower()):
         item = item.strip()

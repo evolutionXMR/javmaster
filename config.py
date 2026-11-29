@@ -38,10 +38,18 @@ JAVMASTER_SETTINGS_FILE = env("JAVMASTER_SETTINGS_FILE", f"{DATA_DIR}/javmaster_
 JAVMASTER_RESOURCE_STATE_FILE = env("JAVMASTER_RESOURCE_STATE_FILE", f"{DATA_DIR}/resource_state.json")
 CLEANUP_PATH = env("CLEANUP_PATH", "/downloads")
 
-# Metadata sources. METADATA_SOURCE_ORDER controls scrape fallback order.
-# Default skips official FANZA/DMM because it can return age/region-block pages from AU,
-# which are not valid movie metadata for automated scraping.
+# Metadata sources.
+# METADATA_SOURCE_ORDER: actress new-work lookup order (bot.py supports
+#   avwikidb, r18dev, fanza/dmm, javdb, javbus).
+# SCRAPE_SOURCE_ORDER: NFO scrape fallback order (jav_scraper.py supports
+#   fanza/dmm, javdb, javbus, javlibrary). If unset, an explicitly set
+#   METADATA_SOURCE_ORDER is reused for backward compatibility; otherwise the
+#   default skips official FANZA/DMM because it can return age/region-block
+#   pages from AU, which are not valid movie metadata for automated scraping.
 METADATA_SOURCE_ORDER = env("METADATA_SOURCE_ORDER", "avwikidb,r18dev,fanza,javdb,javbus,javlibrary")
+SCRAPE_SOURCE_ORDER = env("SCRAPE_SOURCE_ORDER") or (
+    METADATA_SOURCE_ORDER if env("METADATA_SOURCE_ORDER") else "javdb,javbus,javlibrary"
+)
 AVWIKIDB_BASE_URL = env("AVWIKIDB_BASE_URL", "https://avwikidb.com")
 R18DEV_BASE_URL = env("R18DEV_BASE_URL", "https://r18.dev")
 FANZA_BASE_URL = env("FANZA_BASE_URL", "https://www.dmm.co.jp")
