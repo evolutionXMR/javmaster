@@ -798,8 +798,73 @@ def aria2_task_name(t):
 
 
 # Deliberately limited: a generic ABC-123 (or a codec) is not JAV evidence.
-# Unrecognized studios stay unknown unless the downloader explicitly labels JAV.
-_JAV_TASK_PREFIXES = frozenset('ABF ABP ACHJ ADN ATID BDA DASS DLDSS FSDSS IPX IPZZ JUFE JUQ JUR MIDA MIDE MIDV MIFD MMUS NGOD PASN PPPE PRWF ROYD SDDE SDJS SONE SORA SNIS SNOS SSIS SSNI SSRE START STARS WAAA WAWA'.split())
+# A prefix counts only if it is a known studio below, or it appears in the
+# user's own JavMaster records (code watchlist, actress works, resource state,
+# bot tasks). Anything else stays unknown unless the downloader labels it JAV.
+_JAV_TASK_PREFIXES = frozenset('''
+ AARM ABF ABP ABS ABW ACHJ ADN AKDL ALDN AMBI APAA APNS ATFB ATID ATKD AVOP AVSA
+ BAGR BBAN BBI BDA BIJN BLK BLOR CAWD CEAD CEMD CJOD CLOT CRNX DASD DASS DLDSS
+ DOCP DSOD DVAJ DVDMS DVMM EBOD EKDV ERKR EYAN FADSS FCDSS FFT FSDSS FSET FSTU FWAY
+ GQN GVH HALT HBAD HEYZO HMN HND HODV HOMA HTTM HUNTA HUNTB IENF IPX IPZ IPZZ
+ JBD JJDA JRZE JUC JUFD JUFE JUL JUQ JUR JUVR JUX JYMA KAWD KBI KIRE KIWVR KTRA
+ LUXU MADV MANX MBDD MDBK MDON MDTM MDVR MEK MEYD MFYD MGMJ MIAA MIAB MIAD MIBB
+ MIDA MIDD MIDE MIDV MIFD MIHD MIKR MIMK MIRD MISM MIUM MIZD MKMP MMKS MMUS MNGS MOND
+ MRSS MUDR MVG MVSD MXGS NACR NGOD NHDTB NKKD NMSL NNOD NSFS NSPS OAE OFES OFJE OKAX
+ PBD PFES PPPD PPPE PRED PRWF PTES REBD REBDB ROYD RBK SAVR SCOP
+ SDAB SDDE SDJS SDMF SDMU SDNM SGKI SHKD SIVR SIRO SKMJ SMJX SNIS SNOS SNYZ SONE
+ SORA SPRD SSIS SSNI SSPD SSRE STARS START STKO SUPD TKTEK TPPN TTJK 
+ VENX VRTM WAAA WANZ WAWA XRW XVSR YMDS YMSR YSN ZEX ZMAR ZZZA
+'''.split())
+# Tokens that look like codes but are encoding/format noise; never learned.
+_NOT_JAV_PREFIXES = frozenset('AAC AC AVC BIT DD DDP DTS DV EAC FLAC HD HDR HEVC ISO MP MPEG TRUEHD UHD UTF WEB WEBDL WEBRIP'.split())
+_RECORD_CODE_RE = re.compile(r'(?<![A-Z0-9])(\d{0,4})([A-Z]{2,8})-\d{2,6}(?![0-9])')
+_TASK_CODE_RE = re.compile(r'(?<![A-Z0-9])(\d{0,4})([A-Z]{2,8})[- ]?\d{3,5}(?:CH|[CU])?(?![A-Z0-9])')
+_learned_prefix_cache = {'key': None, 'prefixes': frozenset()}
+
+
+def _learned_jav_prefixes():
+    """Code prefixes from the user's own records, re-read only when a file changes."""
+    files = (WATCHLIST_FILE, ACTRESS_WATCHLIST_FILE, RESOURCE_STATE_FILE, BOT_TASKS_FILE)
+    key = []
+    for path in files:
+        try:
+            state = os.stat(path)
+            key.append((path, state.st_mtime_ns, state.st_size))
+        except OSError:
+            key.append((path, None, None))
+    key = tuple(key)
+    if _learned_prefix_cache['key'] == key:
+        return _learned_prefix_cache['prefixes']
+    prefixes = set()
+    for path, mtime, _ in key:
+        if mtime is None:
+            continue
+        try:
+            with open(path, encoding='utf-8', errors='ignore') as handle:
+                text = handle.read().upper()
+        except OSError:
+            continue
+        for digits, letters in _RECORD_CODE_RE.findall(text):
+            if letters not in _NOT_JAV_PREFIXES:
+                prefixes.add(letters)
+                if digits:
+                    prefixes.add(digits + letters)
+    result = frozenset(prefixes)
+    _learned_prefix_cache.update(key=key, prefixes=result)
+    return result
+
+
+def _jav_prefix_evidence(name):
+    learned = None
+    for match in _TASK_CODE_RE.finditer(name):
+        digits, letters = match.groups()
+        if letters in _JAV_TASK_PREFIXES:
+            return '已知 JAV 番号前缀'
+        if learned is None:
+            learned = _learned_jav_prefixes()
+        if letters in learned or (digits and digits + letters in learned):
+            return '番号前缀见于你的关注/资源记录'
+    return None
 
 
 def classify_task_media(task, client):
@@ -833,8 +898,10 @@ def classify_task_media(task, client):
         kind, reason = 'tv_movie', '季/集命名'
     elif re.search(r'(?<![A-Z0-9])(?:19\d{2}|20\d{2})(?![A-Z0-9])', name):
         kind, reason = 'tv_movie', '影视年份命名（推断）'
-    elif any(m.group(1) in _JAV_TASK_PREFIXES for m in re.finditer(r'(?<![A-Z0-9])([A-Z]{2,6})[- ]?\d{3,5}(?:CH|[CU])?(?![A-Z0-9])', name)) or re.search(r'(?<![A-Z0-9])FC2[-_ ]?(?:PPV[-_ ]?)?\d{5,9}(?![A-Z0-9])', name):
+    elif re.search(r'(?<![A-Z0-9])FC2[-_ ]?(?:PPV[-_ ]?)?\d{5,9}(?![A-Z0-9])', name):
         kind, reason = 'jav', '已知 JAV 番号前缀'
+    elif evidence := _jav_prefix_evidence(name):
+        kind, reason = 'jav', evidence
     else:
         kind, reason = 'unknown', '没有足够的分类证据'
     return {'media_type': kind, 'media_type_reason': reason, 'jav_scrape_eligible': kind == 'jav'}

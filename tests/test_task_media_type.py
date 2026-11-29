@@ -64,6 +64,66 @@ class ClassificationTests(unittest.TestCase):
 from unittest.mock import AsyncMock, patch
 
 
+class LearnedPrefixTests(unittest.TestCase):
+    def setUp(self):
+        import json, tempfile, os
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = self.tmp.name
+        self.files = {name: os.path.join(d, name + '.json') for name in ('watch', 'actress', 'state', 'bot')}
+        with open(self.files['watch'], 'w', encoding='utf-8') as f:
+            json.dump(['QWXZ-424'], f)
+        with open(self.files['actress'], 'w', encoding='utf-8') as f:
+            json.dump([{'name': 'x', 'works': [{'code': 'ZQPK-1271'}, {'code': 'DTS-512'}, {'code': '277KJVB-018'}]}], f)
+        for key in ('state', 'bot'):
+            with open(self.files[key], 'w', encoding='utf-8') as f:
+                f.write('{}')
+        for attr, key in (('WATCHLIST_FILE', 'watch'), ('ACTRESS_WATCHLIST_FILE', 'actress'),
+                          ('RESOURCE_STATE_FILE', 'state'), ('BOT_TASKS_FILE', 'bot')):
+            patcher = patch.object(core, attr, self.files[key])
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        core._learned_prefix_cache.update(key=None, prefixes=frozenset())
+        self.addCleanup(core._learned_prefix_cache.update, key=None, prefixes=frozenset())
+
+    def classify(self, name):
+        return core.classify_task_media({'name': name}, 'qbittorrent')['media_type']
+
+    def test_prefixes_from_user_records_count_as_jav(self):
+        for name in ('QWXZ-501', '[FHD] zqpk-1300ch.mp4', 'ZQPK 1300', '277KJVB-020'):
+            with self.subTest(name=name):
+                self.assertEqual(self.classify(name), 'jav')
+
+    def test_learning_keeps_safety_rules(self):
+        cases = {
+            'DTS-512': 'unknown',          # format noise is never learned
+            'ABC-123': 'unknown',          # still not evidence
+            'NOTQWXZ-501': 'unknown',      # must start at a word boundary
+            'QWXZ-501.2024.1080p': 'tv_movie',
+            'QWXZ-501.S01E02': 'tv_movie',
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.classify(name), expected)
+
+    def test_cache_refreshes_when_records_change(self):
+        import json, os, time
+        self.assertEqual(self.classify('NEWP-100'), 'unknown')
+        with open(self.files['watch'], 'w', encoding='utf-8') as f:
+            json.dump(['QWXZ-424', 'NEWP-001'], f)
+        later = time.time() + 5
+        os.utime(self.files['watch'], (later, later))
+        self.assertEqual(self.classify('NEWP-100'), 'jav')
+
+    def test_expanded_builtin_and_digit_prefixes(self):
+        core._learned_prefix_cache.update(key=None, prefixes=frozenset())
+        with patch.object(core, '_learned_jav_prefixes', return_value=frozenset()):
+            for name in ('MEYD-890', 'HND-123', 'CAWD-700ch', '300MIUM-1100', 'HEYZO-3300'):
+                with self.subTest(name=name):
+                    self.assertEqual(self.classify(name), 'jav')
+            self.assertEqual(self.classify('H264-1080 x265-2160 DTS-512'), 'unknown')
+
+
 class TaskMediaIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_rows_classified_for_each_client_and_page(self):
         fixtures = {
