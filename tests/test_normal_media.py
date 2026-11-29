@@ -23,7 +23,7 @@ except ModuleNotFoundError:
 
 class NormalMediaTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or tempfile.gettempdir())
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.source = self.base / "downloads"
@@ -129,7 +129,7 @@ class NormalMediaTests(unittest.TestCase):
 
     def test_incomplete_samples_trailers_and_unsupplied_files_excluded(self):
         video = self.file("Movie.2020.mkv")
-        others = [self.file(p) for p in ("Samples/Movie.mkv", "movie-trailer.mp4", "x.mkv.part", "x.mp4.!qB", "x.mkv.aria2", "x.part.mkv", "random.srt", "notes.txt")]
+        others = [self.file(p) for p in ("Samples/Movie.mkv", "movie-trailer.mp4", "x.mkv.part", "x.mp4.!qB", "x.mkv.aria2", "x.mkv.crdownload", "x.mkv.gopeed", "random.srt", "notes.txt")]
         self.file("Movie.2020.en.srt")
         plan = self.plan([video] + others, "movie")
         self.assertEqual([f["source"] for f in plan["files"]], [video])
@@ -345,8 +345,11 @@ class NormalMediaTests(unittest.TestCase):
         self.assertEqual(result["poster_written"], 1)
         self.assertEqual(result["verified"], 3)
         self.assertEqual(media.execute_plan(plan, poster_bytes=jpeg)["existing"], 3)
-        with self.assertRaises(ValueError):
-            media.execute_plan(plan, poster_bytes=jpeg[:-2] + b"other\xff\xd9")
+        # A different existing poster is kept (never overwritten) with a warning.
+        kept = media.execute_plan(plan, poster_bytes=jpeg[:-2] + b"other\xff\xd9")
+        self.assertTrue(kept["poster_preserved_existing"])
+        self.assertTrue(any("poster" in w.lower() for w in kept["warnings"]))
+        self.assertEqual(kept["poster_written"], 0)
         self.assertEqual(poster.read_bytes(), jpeg)
 
 

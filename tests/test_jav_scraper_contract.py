@@ -98,4 +98,12 @@ async def main():
         assert Path(result_many["save_dir"]) == out_dir / "多人作品" / "WXYZ-456"
     print("ok")
 
-asyncio.run(main())
+# This contract runs at import time; restore the module globals it patches so
+# other test modules (e.g. test_jav_scraper_safety) see the real functions.
+_orig_fetch_metadata = jav_scraper.fetch_metadata
+_orig_download_file = jav_scraper._download_file
+try:
+    asyncio.run(main())
+finally:
+    jav_scraper.fetch_metadata = _orig_fetch_metadata
+    jav_scraper._download_file = _orig_download_file

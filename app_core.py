@@ -1,10 +1,15 @@
 import asyncio
+import base64
+import copy
 import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
+import tempfile
 import time
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -70,22 +75,104 @@ DEFAULT_SETTINGS = {
 }
 WEB_PASSWORD_SALT = "javmaster:v1:"
 DEFAULT_WEB_USERNAME = os.environ.get("WEB_USERNAME", "admin")
-DEFAULT_WEB_PASSWORD_HASH = hashlib.sha256((WEB_PASSWORD_SALT + os.environ.get("WEB_PASSWORD", "change-me-now")).encode("utf-8")).hexdigest()
+DEFAULT_WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "change-me-now")
+# Kept for backward compatibility with older imports; no longer used for login.
+DEFAULT_WEB_PASSWORD_HASH = hashlib.sha256((WEB_PASSWORD_SALT + DEFAULT_WEB_PASSWORD).encode("utf-8")).hexdigest()
+# Settings keys that must never be sent to the browser.
+SECRET_SETTING_KEYS = ("gopeed_token", "qbittorrent_password", "aria2_secret", "jellyfin_api_key", "web_password_hash", "web_password")
+# Completed-task keys remembered for download notifications. Current done
+# tasks are always kept; this only caps tasks that already left the list.
+_COMPLETION_SEEN_CAP = 5000
+JAVMASTER_TASKS_FILE = os.environ.get("JAVMASTER_TASKS_FILE", f"{DATA_DIR}/javmaster_tasks.json")
+JAVMASTER_TASK_TAG = "JavMaster"
+
+
+def _json_default(default):
+    return [] if default is None else copy.deepcopy(default)
+
+
+def _load_json_sync(path, default=None):
+    """Read a JSON state file.
+
+    Writers always replace files atomically, so a decode error means a really
+    corrupt file (or a legacy non-atomic writer). Keep a timestamped copy before
+    falling back to the default, so a following save can never silently destroy
+    the only copy of the user's watchlists.
+    """
+    if not os.path.exists(path):
+        return _json_default(default)
+    last_exc = None
+    for attempt in range(3):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError) as exc:
+            last_exc = exc
+            time.sleep(0.05 * (attempt + 1))
+    try:
+        backup = f"{path}.corrupt-{int(time.time())}"
+        if not os.path.exists(backup):
+            shutil.copy2(path, backup)
+        print(f"⚠️ JSON state file unreadable ({last_exc}); kept a copy at {backup}")
+    except Exception as exc:  # pragma: no cover - best effort
+        print(f"⚠️ JSON state file unreadable ({last_exc}); backup failed: {exc}")
+    return _json_default(default)
+
+
+def _save_json_sync(path, data):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o666 & ~_current_umask())
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _current_umask():
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
 
 
 async def load_json(path, default=None):
-    def _load():
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return [] if default is None else default
-        return [] if default is None else default
-    return await asyncio.to_thread(_load)
+    return await asyncio.to_thread(_load_json_sync, path, default)
 
 
+# One process-wide lock for every JSON state file: the Web UI, the Discord bot
+# and background schedulers all run in this process and share these files.
 _RESOURCE_STATE_SAVE_LOCK = asyncio.Lock()
+_JSON_LOCK = _RESOURCE_STATE_SAVE_LOCK
+
+
+async def update_json(path, default, mutate):
+    """Atomic read-modify-write of one JSON file under the shared lock.
+
+    ``mutate`` receives the freshly loaded data and either mutates it in place
+    (return None) or returns the replacement. Long-running jobs must use this
+    for their final write instead of saving a snapshot taken minutes earlier.
+    """
+    async with _JSON_LOCK:
+        def _do():
+            data = _load_json_sync(path, default)
+            replacement = mutate(data)
+            if replacement is not None:
+                data = replacement
+            _save_json_sync(path, data)
+            return data
+        return await asyncio.to_thread(_do)
 
 
 def _merge_download_completion_notify(existing, incoming):
@@ -122,16 +209,15 @@ def _merge_download_completion_notify(existing, incoming):
                 old_ts, cur_ts = 0, 0
             if key not in seen or old_ts > cur_ts:
                 seen[key] = ts
-        if len(seen) > 500:
-            seen = dict(sorted(seen.items(), key=lambda kv: int(kv[1] or 0), reverse=True)[:500])
+        if len(seen) > _COMPLETION_SEEN_CAP:
+            seen = dict(sorted(seen.items(), key=lambda kv: int(kv[1] or 0), reverse=True)[:_COMPLETION_SEEN_CAP])
         new_state["seen"] = seen
     return incoming
 
 
 async def save_json(path, data):
-    async with _RESOURCE_STATE_SAVE_LOCK:
+    async with _JSON_LOCK:
         def _save():
-            os.makedirs(os.path.dirname(path), exist_ok=True)
             data_to_save = data
             try:
                 if os.path.abspath(path) == os.path.abspath(RESOURCE_STATE_FILE) and isinstance(data, dict) and os.path.exists(path):
@@ -140,49 +226,91 @@ async def save_json(path, data):
                     data_to_save = _merge_download_completion_notify(existing, data)
             except Exception:
                 data_to_save = data
-            tmp_path = f"{path}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data_to_save, f, ensure_ascii=False, indent=4)
-            os.replace(tmp_path, path)
+            _save_json_sync(path, data_to_save)
         await asyncio.to_thread(_save)
 
 
-def hash_web_password(password):
+PBKDF2_ITERATIONS = 240_000
+
+
+def _legacy_password_hash(password):
     return hashlib.sha256((WEB_PASSWORD_SALT + str(password)).encode("utf-8")).hexdigest()
+
+
+def hash_web_password(password, *, salt=None, iterations=PBKDF2_ITERATIONS):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt.encode("ascii"), int(iterations)).hex()
+    return f"pbkdf2_sha256${int(iterations)}${salt}${digest}"
+
+
+def verify_password_hash(password, stored):
+    """Constant-time check for PBKDF2 hashes and legacy salted SHA-256 hashes."""
+    stored = str(stored or "")
+    password = str(password or "")
+    if stored.startswith("pbkdf2_sha256$"):
+        try:
+            _, iterations, salt, digest = stored.split("$", 3)
+            candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("ascii"), int(iterations)).hex()
+        except Exception:
+            return False
+        return hmac.compare_digest(candidate, digest)
+    return bool(stored) and hmac.compare_digest(_legacy_password_hash(password), stored)
 
 
 async def get_web_auth_settings():
     settings = await load_json(SETTINGS_FILE, {})
     if not isinstance(settings, dict):
         settings = {}
+    stored = str(settings.get("web_password_hash") or "")
     return {
         "username": str(settings.get("web_username") or DEFAULT_WEB_USERNAME),
-        "password_hash": str(settings.get("web_password_hash") or DEFAULT_WEB_PASSWORD_HASH),
+        "password_hash": stored,
+        "uses_default_password": not stored and DEFAULT_WEB_PASSWORD == "change-me-now",
     }
+
+
+def _password_matches(auth, password):
+    if auth.get("password_hash"):
+        return verify_password_hash(password, auth["password_hash"])
+    return hmac.compare_digest(str(password or "").encode("utf-8"), DEFAULT_WEB_PASSWORD.encode("utf-8"))
 
 
 async def verify_web_login(username, password):
     auth = await get_web_auth_settings()
-    return hmac.compare_digest(str(username or ""), auth["username"]) and hmac.compare_digest(hash_web_password(password or ""), auth["password_hash"])
+    user_ok = hmac.compare_digest(str(username or "").encode("utf-8"), auth["username"].encode("utf-8"))
+    pass_ok = await asyncio.to_thread(_password_matches, auth, password)
+    if not (user_ok and pass_ok):
+        return False
+    if auth.get("password_hash") and not auth["password_hash"].startswith("pbkdf2_sha256$"):
+        # Transparent upgrade of the old fast SHA-256 hash after a successful login.
+        new_hash = await asyncio.to_thread(hash_web_password, password)
+        def _upgrade(settings):
+            if not isinstance(settings, dict):
+                return None
+            if settings.get("web_password_hash") == auth["password_hash"]:
+                settings["web_password_hash"] = new_hash
+            return None
+        await update_json(SETTINGS_FILE, {}, _upgrade)
+    return True
 
 
 async def change_web_password(current_password, new_password, username=None):
     auth = await get_web_auth_settings()
-    if not hmac.compare_digest(hash_web_password(current_password or ""), auth["password_hash"]):
+    if not await asyncio.to_thread(_password_matches, auth, current_password):
         return {"ok": False, "error": "当前密码不正确"}
     new_password = str(new_password or "")
-    if len(new_password) < 6:
-        return {"ok": False, "error": "新密码至少需要 6 位"}
-    settings = await load_json(SETTINGS_FILE, {})
-    if not isinstance(settings, dict):
-        settings = {}
-    if username is not None and str(username).strip():
-        settings["web_username"] = str(username).strip()
-    else:
-        settings["web_username"] = auth["username"]
-    settings["web_password_hash"] = hash_web_password(new_password)
-    await save_json(SETTINGS_FILE, settings)
-    return {"ok": True, "username": settings["web_username"]}
+    if len(new_password) < 8:
+        return {"ok": False, "error": "新密码至少需要 8 位"}
+    new_hash = await asyncio.to_thread(hash_web_password, new_password)
+    new_username = str(username).strip() if username is not None and str(username).strip() else auth["username"]
+    def _apply(settings):
+        if not isinstance(settings, dict):
+            settings = {}
+        settings["web_username"] = new_username
+        settings["web_password_hash"] = new_hash
+        return settings
+    await update_json(SETTINGS_FILE, {}, _apply)
+    return {"ok": True, "username": new_username}
 
 
 async def get_settings():
@@ -225,8 +353,8 @@ async def get_settings():
     merged["jellyfin_enabled"] = bool(merged.get("jellyfin_enabled", False))
     merged["jellyfin_url"] = str(merged.get("jellyfin_url") or "").rstrip("/")
     merged["jellyfin_api_key_set"] = bool(settings.get("jellyfin_api_key"))
-    # Never return persisted secrets to the browser.
-    for secret_key in ("gopeed_token", "qbittorrent_password", "aria2_secret", "jellyfin_api_key"):
+    # Never return persisted secrets (including the login password hash) to the browser.
+    for secret_key in SECRET_SETTING_KEYS:
         merged.pop(secret_key, None)
     return merged
 
@@ -283,12 +411,15 @@ async def save_settings(payload):
 
 def _quote_env_value(value):
     value = str(value or "")
-    if not value or any(ch.isspace() or ch in value for ch in ['#', '"', "'"]):
+    if not value or any(ch.isspace() for ch in value) or any(ch in value for ch in ('#', '"', "'", "\\", "$")):
         return json.dumps(value, ensure_ascii=False)
     return value
 
 
 def set_dotenv_value(key, value):
+    value = str(value or "")
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise ValueError(f"{key} 不能包含换行或空字符")
     path = DOTENV_FILE
     lines = []
     if os.path.exists(path):
@@ -306,6 +437,24 @@ def set_dotenv_value(key, value):
         out.append(f"{key}={_quote_env_value(value)}")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out).rstrip() + "\n")
+
+
+def _secret_for_override(overrides, raw, url_key, secret_key, saved_url, fallback="", normalize=None):
+    """Pick the secret for a connection (test) request.
+
+    An explicit secret in ``overrides`` always wins. Otherwise the saved secret
+    is used only when the URL is unchanged, so a connection test pointed at a
+    new/foreign URL can never receive the stored token or password.
+    """
+    normalize = normalize or normalize_base_url
+    explicit = str(overrides.get(secret_key) or "").strip()
+    if explicit:
+        return explicit
+    override_url = overrides.get(url_key)
+    if override_url is not None and str(override_url).strip():
+        if normalize(override_url).rstrip("/").lower() != normalize(saved_url).rstrip("/").lower():
+            return ""
+    return str(raw.get(secret_key) or fallback or "").strip()
 
 
 async def update_config_token(token):
@@ -328,8 +477,8 @@ async def gopeed_connection_settings(include_secret=False, overrides=None):
         raw = {}
     overrides = overrides or {}
     url = normalize_gopeed_url(overrides.get("gopeed_url") or raw.get("gopeed_url") or GOPEED_URL)
-    # Blank override token keeps the saved/config token; nonblank override token is used only for testing unless saved.
-    token = str(overrides.get("gopeed_token") or raw.get("gopeed_token") or GOPEED_TOKEN or "").strip()
+    # Blank override token keeps the saved/config token only while the URL is unchanged.
+    token = _secret_for_override(overrides, raw, "gopeed_url", "gopeed_token", raw.get("gopeed_url") or GOPEED_URL, GOPEED_TOKEN, normalize=normalize_gopeed_url)
     username = str(overrides.get("gopeed_username") if overrides.get("gopeed_username") is not None else raw.get("gopeed_username") or "").strip()
     download_path = str(overrides.get("gopeed_download_path") if overrides.get("gopeed_download_path") is not None else raw.get("gopeed_download_path") or DEFAULT_GOPEED_DOWNLOAD_PATH).strip()
     data = {"url": url, "username": username, "download_path": download_path, "token_set": bool(token)}
@@ -411,7 +560,7 @@ async def jellyfin_connection_settings(include_secret=False, overrides=None):
         raw = {}
     overrides = overrides or {}
     url = normalize_jellyfin_url(overrides.get("jellyfin_url") if overrides.get("jellyfin_url") is not None else raw.get("jellyfin_url") or "")
-    api_key = str(overrides.get("jellyfin_api_key") or raw.get("jellyfin_api_key") or "").strip()
+    api_key = _secret_for_override(overrides, raw, "jellyfin_url", "jellyfin_api_key", raw.get("jellyfin_url") or "", normalize=normalize_jellyfin_url)
     enabled = bool(overrides.get("jellyfin_enabled") if overrides.get("jellyfin_enabled") is not None else raw.get("jellyfin_enabled", False))
     data = {"enabled": enabled, "url": url, "api_key_set": bool(api_key)}
     if include_secret:
@@ -561,14 +710,16 @@ async def qbittorrent_connection_settings(include_secret=False, overrides=None):
     if not isinstance(raw, dict):
         raw = {}
     overrides = overrides or {}
+    saved_url = raw.get("qbittorrent_url") or "http://192.168.8.88:8080"
+    password = _secret_for_override(overrides, raw, "qbittorrent_url", "qbittorrent_password", saved_url)
     data = {
-        "url": normalize_base_url(overrides.get("qbittorrent_url") or raw.get("qbittorrent_url") or "http://192.168.8.88:8080"),
+        "url": normalize_base_url(overrides.get("qbittorrent_url") or saved_url),
         "username": str(overrides.get("qbittorrent_username") if overrides.get("qbittorrent_username") is not None else raw.get("qbittorrent_username") or "").strip(),
         "download_path": str(overrides.get("qbittorrent_download_path") if overrides.get("qbittorrent_download_path") is not None else raw.get("qbittorrent_download_path") or "/downloads").strip(),
-        "password_set": bool(overrides.get("qbittorrent_password") or raw.get("qbittorrent_password")),
+        "password_set": bool(password),
     }
     if include_secret:
-        data["password"] = str(overrides.get("qbittorrent_password") or raw.get("qbittorrent_password") or "")
+        data["password"] = password
     return data
 
 
@@ -577,13 +728,15 @@ async def aria2_connection_settings(include_secret=False, overrides=None):
     if not isinstance(raw, dict):
         raw = {}
     overrides = overrides or {}
+    saved_url = raw.get("aria2_url") or "http://192.168.8.88:6800/jsonrpc"
+    secret = _secret_for_override(overrides, raw, "aria2_url", "aria2_secret", saved_url)
     data = {
-        "url": str(overrides.get("aria2_url") or raw.get("aria2_url") or "http://192.168.8.88:6800/jsonrpc").strip(),
+        "url": str(overrides.get("aria2_url") or saved_url).strip(),
         "download_path": str(overrides.get("aria2_download_path") if overrides.get("aria2_download_path") is not None else raw.get("aria2_download_path") or "/downloads").strip(),
-        "secret_set": bool(overrides.get("aria2_secret") or raw.get("aria2_secret")),
+        "secret_set": bool(secret),
     }
     if include_secret:
-        data["secret"] = str(overrides.get("aria2_secret") or raw.get("aria2_secret") or "")
+        data["secret"] = secret
     return data
 
 
@@ -682,15 +835,34 @@ async def get_config_summary():
     return {"ok": False, "client": client, "error": "unsupported client"}
 
 
-async def list_tasks(status="running", download_client=None):
+ARIA2_TASK_KEYS = ["gid", "status", "totalLength", "completedLength", "downloadSpeed", "uploadSpeed", "connections", "numSeeders", "files", "bittorrent", "dir", "infoHash", "following", "followedBy"]
+
+
+def _api_failed(res):
+    return isinstance(res, dict) and bool(res.get("error"))
+
+
+async def list_tasks(status="running", download_client=None, strict=False):
+    """List downloader tasks. ``strict`` raises instead of returning [] when the
+    downloader cannot be reached, so callers can tell "empty" from "offline"."""
     client = await selected_download_client(download_client)
+
+    def _fail(res):
+        if strict:
+            raise RuntimeError(f"{client} 连接失败: {(res or {}).get('error') if isinstance(res, dict) else res}")
+        return []
+
     if client == "gopeed":
         statuses = ["done"] if status == "done" else ["running", "pause", "wait", "ready"]
         out = []
         seen = set()
         for st in statuses:
             res = await gopeed_api(f"tasks?status={st}")
-            data = res.get("data", []) if isinstance(res, dict) else []
+            if _api_failed(res) or not isinstance(res, dict):
+                if strict:
+                    return _fail(res)
+                continue
+            data = res.get("data", [])
             if not isinstance(data, list):
                 continue
             for task in data:
@@ -701,20 +873,26 @@ async def list_tasks(status="running", download_client=None):
     if client == "qbittorrent":
         data = await qbittorrent_api("torrents/info")
         if not isinstance(data, list):
-            return []
+            return _fail(data)
         if status == "done":
             return [t for t in data if float(t.get("progress") or 0) >= 1]
         return [t for t in data if float(t.get("progress") or 0) < 1]
     if client == "aria2":
         if status == "running":
-            active = await aria2_rpc("aria2.tellActive", [["gid", "status", "totalLength", "completedLength", "downloadSpeed", "uploadSpeed", "connections", "numSeeders", "files", "bittorrent"]])
-            waiting = await aria2_rpc("aria2.tellWaiting", [0, 100, ["gid", "status", "totalLength", "completedLength", "downloadSpeed", "uploadSpeed", "connections", "numSeeders", "files", "bittorrent"]])
+            active = await aria2_rpc("aria2.tellActive", [ARIA2_TASK_KEYS])
+            waiting = await aria2_rpc("aria2.tellWaiting", [0, 100, ARIA2_TASK_KEYS])
+            if strict and (not isinstance(active, list) or not isinstance(waiting, list)):
+                return _fail(active if not isinstance(active, list) else waiting)
             rows = []
             if isinstance(active, list): rows += active
             if isinstance(waiting, list): rows += [x for x in waiting if x.get("status") in {"active", "waiting", "paused"}]
             return rows
-        stopped = await aria2_rpc("aria2.tellStopped", [0, 100, ["gid", "status", "totalLength", "completedLength", "downloadSpeed", "uploadSpeed", "connections", "numSeeders", "files", "bittorrent"]])
-        return [x for x in stopped if x.get("status") == "complete"] if isinstance(stopped, list) else []
+        stopped = await aria2_rpc("aria2.tellStopped", [0, 1000, ARIA2_TASK_KEYS])
+        if not isinstance(stopped, list):
+            return _fail(stopped)
+        # A .torrent URL first completes as a metadata download whose
+        # ``followedBy`` points at the real BT task; that row is not a download.
+        return [x for x in stopped if x.get("status") == "complete" and not x.get("followedBy")]
     return []
 
 
@@ -867,13 +1045,155 @@ def _jav_prefix_evidence(name):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Tasks created by JavMaster. Every task JavMaster pushes is a JAV download, so
+# it is remembered here (task id, BT info-hash, source link) and, for
+# qBittorrent, also tagged in the downloader. Classification trusts this
+# registry before any name heuristics.
+# ---------------------------------------------------------------------------
+_BTIH_RE = re.compile(r'xt=urn:btih:([0-9A-Za-z]{32,40})', re.I)
+_registry_cache: dict = {'key': None, 'data': None}
+_REGISTRY_CAP = 5000
+
+
+def normalize_infohash(value):
+    value = str(value or '').strip()
+    if re.fullmatch(r'[0-9a-fA-F]{40}', value):
+        return value.lower()
+    if re.fullmatch(r'[A-Za-z2-7]{32}', value):
+        try:
+            return base64.b32decode(value.upper()).hex()
+        except Exception:
+            return ''
+    return ''
+
+
+def infohash_from_link(link):
+    match = _BTIH_RE.search(str(link or ''))
+    return normalize_infohash(match.group(1)) if match else ''
+
+
+def _empty_registry():
+    return {'version': 1, 'ids': {}, 'hashes': {}, 'links': {}}
+
+
+def _javmaster_registry():
+    """Registry + legacy bot task ids, cached by file mtime (sync; cheap)."""
+    key = []
+    for path in (JAVMASTER_TASKS_FILE, BOT_TASKS_FILE):
+        try:
+            st = os.stat(path)
+            key.append((path, st.st_mtime_ns, st.st_size))
+        except OSError:
+            key.append((path, None, None))
+    key = tuple(key)
+    if _registry_cache['key'] == key and _registry_cache['data'] is not None:
+        return _registry_cache['data']
+    reg = _load_json_sync(JAVMASTER_TASKS_FILE, _empty_registry())
+    if not isinstance(reg, dict):
+        reg = _empty_registry()
+    ids = set(str(k) for k in (reg.get('ids') or {}))
+    hashes = set(str(k).lower() for k in (reg.get('hashes') or {}))
+    links = set(str(k) for k in (reg.get('links') or {}))
+    legacy = _load_json_sync(BOT_TASKS_FILE, {})
+    if isinstance(legacy, list):
+        legacy = {str(x): '' for x in legacy}
+    if isinstance(legacy, dict):
+        for task_id in legacy:
+            task_id = str(task_id or '').strip()
+            # Old bot rows sometimes stored the code itself as the key.
+            if task_id and not CODE_RE.fullmatch(task_id.upper()):
+                ids.add(task_id)
+                if normalize_infohash(task_id):
+                    hashes.add(normalize_infohash(task_id))
+    data = {'ids': ids, 'hashes': hashes, 'links': links}
+    _registry_cache.update(key=key, data=data)
+    return data
+
+
+def _task_identity(task, client):
+    """(ids, infohashes, links, tags) a downloader reports for one task."""
+    ids, hashes, links, tags = set(), set(), set(), set()
+    if not isinstance(task, dict):
+        return ids, hashes, links, tags
+    for key in ('id', 'gid', 'following', 'hash'):
+        if task.get(key):
+            ids.add(str(task[key]))
+    for key in ('hash', 'infohash_v1', 'infoHash'):
+        h = normalize_infohash(task.get(key))
+        if h:
+            hashes.add(h)
+    for key in ('magnet_uri',):
+        h = infohash_from_link(task.get(key))
+        if h:
+            hashes.add(h)
+    meta = task.get('meta') if isinstance(task.get('meta'), dict) else {}
+    req = meta.get('req') if isinstance(meta.get('req'), dict) else {}
+    if req.get('url'):
+        links.add(str(req['url']))
+        h = infohash_from_link(req['url'])
+        if h:
+            hashes.add(h)
+    res = meta.get('res') if isinstance(meta.get('res'), dict) else {}
+    h = normalize_infohash(res.get('hash'))
+    if h:
+        hashes.add(h)
+    raw_tags = task.get('tags') or ''
+    for item in (raw_tags if isinstance(raw_tags, (list, tuple, set)) else [raw_tags]):
+        tags.update(t.strip().lower() for t in re.split(r'[,;]', str(item)) if t.strip())
+    labels = req.get('labels') if isinstance(req.get('labels'), dict) else {}
+    if labels.get('creator'):
+        tags.add(str(labels['creator']).lower())
+    return ids, hashes, links, tags
+
+
+def is_javmaster_task(task, client):
+    ids, hashes, links, tags = _task_identity(task, client)
+    if JAVMASTER_TASK_TAG.lower() in tags:
+        return True
+    reg = _javmaster_registry()
+    return bool(ids & reg['ids'] or hashes & reg['hashes'] or links & reg['links'])
+
+
+async def record_javmaster_task(client, *, task_id=None, infohash=None, link=None, code=None, task=None):
+    """Remember a task JavMaster created so it is always classified as JAV."""
+    ids, hashes, links, _ = _task_identity(task or {}, client)
+    if task_id:
+        ids.add(str(task_id))
+    h = normalize_infohash(infohash) or infohash_from_link(link)
+    if h:
+        hashes.add(h)
+    if link:
+        links.add(str(link))
+    if not (ids or hashes or links):
+        return None
+    entry = {'client': client, 'code': str(code or '').upper(), 'ts': int(time.time())}
+
+    def _apply(reg):
+        if not isinstance(reg, dict):
+            reg = _empty_registry()
+        for section, values in (('ids', ids), ('hashes', hashes), ('links', links)):
+            bucket = reg.setdefault(section, {})
+            for value in values:
+                bucket[value] = dict(entry)
+            if len(bucket) > _REGISTRY_CAP:
+                keep = sorted(bucket.items(), key=lambda kv: int((kv[1] or {}).get('ts') or 0), reverse=True)[:_REGISTRY_CAP]
+                reg[section] = dict(keep)
+        return reg
+
+    return await update_json(JAVMASTER_TASKS_FILE, _empty_registry(), _apply)
+
+
 def classify_task_media(task, client):
     """Read-only, conservative task classification shared by UI and scrape guard.
 
-    Explicit category/tag labels win; conflicting labels fail closed. Naming
-    hints distinguish ordinary media before checking a bounded studio allowlist.
+    Tasks JavMaster itself created are always JAV. Otherwise explicit
+    category/tag labels win; conflicting labels fail closed. Naming hints
+    distinguish ordinary media before checking a bounded studio allowlist.
     No URLs, arbitrary directory names, or generic letter-number codes are trusted.
     """
+    if is_javmaster_task(task, client):
+        return {'media_type': 'jav', 'media_type_reason': '由 JavMaster 创建的任务', 'jav_scrape_eligible': True}
     labels = []
     for key in ('category', 'tags'):
         value = task.get(key) or []
@@ -907,9 +1227,9 @@ def classify_task_media(task, client):
     return {'media_type': kind, 'media_type_reason': reason, 'jav_scrape_eligible': kind == 'jav'}
 
 
-async def task_display_rows(status="running", download_client=None):
+async def task_display_rows(status="running", download_client=None, strict=False):
     client = await selected_download_client(download_client)
-    tasks = await list_tasks(status, client)
+    tasks = await list_tasks(status, client, strict=strict) if strict else await list_tasks(status, client)
     rows = []
     for t in tasks:
         if client == "gopeed":
@@ -950,42 +1270,72 @@ async def check_download_completion_notifications():
     not spam Discord. Later runs return only newly completed task rows.
     """
     settings = await get_settings()
+    enabled = bool(settings.get("download_completion_notify_enabled", True))
     client = await selected_download_client()
-    state = await get_resource_state()
-    notify = state.setdefault("download_completion_notify", {})
-    clients = notify.setdefault("clients", {})
-    client_state = clients.setdefault(client, {"initialized": False, "seen": {}})
     try:
-        rows = await task_display_rows("done", client)
+        # strict: an unreachable downloader must not look like "no done tasks",
+        # otherwise the first baseline is empty and everything is announced later.
+        rows = await task_display_rows("done", client, strict=True)
     except Exception as exc:
-        client_state["last_error"] = str(exc)
-        await save_json(RESOURCE_STATE_FILE, state)
-        return {"enabled": bool(settings.get("download_completion_notify_enabled", True)), "client": client, "initialized": bool(client_state.get("initialized")), "new": [], "error": str(exc)}
+        def _record_error(state):
+            if not isinstance(state, dict):
+                return None
+            cs = state.setdefault("download_completion_notify", {}).setdefault("clients", {}).setdefault(client, {"initialized": False, "seen": {}})
+            cs["last_error"] = str(exc)
+            return None
+        await update_json(RESOURCE_STATE_FILE, {}, _record_error)
+        state = await get_resource_state()
+        cs = ((state.get("download_completion_notify") or {}).get("clients") or {}).get(client) or {}
+        return {"enabled": enabled, "client": client, "initialized": bool(cs.get("initialized")), "new": [], "error": str(exc)}
     now = int(time.time())
     current = {_download_completion_key(r): r for r in rows}
-    seen = client_state.get("seen") if isinstance(client_state.get("seen"), dict) else {}
-    if not client_state.get("initialized"):
-        client_state["seen"] = {k: now for k in current}
-        client_state["initialized"] = True
+    outcome = {}
+
+    def _apply(state):
+        if not isinstance(state, dict):
+            state = {}
+        clients = state.setdefault("download_completion_notify", {}).setdefault("clients", {})
+        client_state = clients.setdefault(client, {"initialized": False, "seen": {}})
+        seen = client_state.get("seen") if isinstance(client_state.get("seen"), dict) else {}
+        if not client_state.get("initialized"):
+            client_state["seen"] = {k: now for k in current}
+            client_state["initialized"] = True
+            client_state["last_checked"] = now
+            client_state.pop("last_error", None)
+            outcome.update(initialized=False, new=[])
+            return state
+        new_rows = [row for key, row in current.items() if key not in seen]
+        for key in current:
+            seen[key] = now
+        if len(seen) > _COMPLETION_SEEN_CAP:
+            # Never drop a key that is still in the done list (that would
+            # re-announce it next minute); only forget tasks that left it.
+            old = sorted(((k, v) for k, v in seen.items() if k not in current), key=lambda kv: int(kv[1] or 0), reverse=True)
+            keep = max(0, _COMPLETION_SEEN_CAP - len(current))
+            seen = {**dict(old[:keep]), **{k: now for k in current}}
+        client_state["seen"] = seen
         client_state["last_checked"] = now
-        await save_json(RESOURCE_STATE_FILE, state)
-        return {"enabled": bool(settings.get("download_completion_notify_enabled", True)), "client": client, "initialized": False, "new": [], "baseline_count": len(current)}
-    new_rows = []
-    for key, row in current.items():
-        if key not in seen:
-            new_rows.append(row)
-        seen[key] = now
-    if len(seen) > 500:
-        seen = dict(sorted(seen.items(), key=lambda kv: kv[1], reverse=True)[:500])
-    client_state["seen"] = seen
-    client_state["last_checked"] = now
-    client_state.pop("last_error", None)
-    await save_json(RESOURCE_STATE_FILE, state)
-    return {"enabled": bool(settings.get("download_completion_notify_enabled", True)), "client": client, "initialized": True, "new": new_rows, "baseline_count": len(current)}
+        client_state.pop("last_error", None)
+        outcome.update(initialized=True, new=new_rows)
+        return state
+
+    await update_json(RESOURCE_STATE_FILE, {}, _apply)
+    return {"enabled": enabled, "client": client, "initialized": outcome.get("initialized", True), "new": outcome.get("new", []), "baseline_count": len(current)}
 
 
 MEDIA_EXTENSIONS = {'.mp4', '.mkv', '.avi', '.rmvb', '.wmv', '.mov', '.flv', '.ts', '.webm', '.iso'}
-MIN_SCRAPE_VIDEO_BYTES = 4 * 1024 * 1024 * 1024
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+# Main-video selection for JAV scraping: the chosen video (or the full set of
+# parts cd1/cd2…, A/B/C…) must hold at least this share of the task's bytes.
+SCRAPE_MAIN_VIDEO_RATIO = min(0.99, max(0.5, _env_float("SCRAPE_MAIN_VIDEO_RATIO", 0.9)))
+# Absolute floor so a folder that only holds an ad clip is never "scraped".
+MIN_SCRAPE_VIDEO_BYTES = int(_env_float("SCRAPE_MIN_VIDEO_MB", 300) * 1024 * 1024)
 
 
 def _is_under(path, root):
@@ -1029,80 +1379,335 @@ def _resolve_existing_download_source(path):
     return normalized
 
 
+OUTPUT_DIR_NAMES = {'JAV_Sorted', 'MDC_Failed', 'toBeSorted', 'Chinese_Sorted'}
+OUTPUT_DIR_NAMES_LOWER = {x.lower() for x in OUTPUT_DIR_NAMES} | {'javsorted', '国产'}
+# In-progress files written by qBittorrent / Aria2 / Gopeed / browsers.
+DOWNLOAD_TEMP_SUFFIXES = ('.part', '.!qb', '.aria2', '.crdownload', '.tmp', '.gopeed', '.downloading')
+SUBTITLE_EXTENSIONS = {'.srt', '.ass', '.ssa', '.vtt', '.sub', '.idx', '.sup'}
+DOWNLOAD_ROOT = '/downloads'
+
+
+def _is_temp_download_name(name):
+    return str(name or '').lower().endswith(DOWNLOAD_TEMP_SUFFIXES)
+
+
 def _task_folder_for_source(source_path):
-    """Return exact task folder under /downloads; never cross output boundaries."""
+    """Validate a task *folder* under /downloads; never cross output boundaries.
+
+    Only directories are accepted. A single file never widens to its parent
+    (that parent may be a save/category directory shared by many tasks).
+    """
     source = Path(_safe_download_path(source_path)).resolve()
-    downloads = Path('/downloads').resolve()
+    downloads = Path(DOWNLOAD_ROOT).resolve()
     try:
         rel = source.relative_to(downloads)
     except Exception:
         raise ValueError(f'路径不在下载目录内: {source_path}')
     if not rel.parts:
         raise ValueError('拒绝使用下载根目录作为任务目录')
-    blocked_first = {'JAV_Sorted', 'MDC_Failed', 'toBeSorted', 'Chinese_Sorted'}
-    if rel.parts[0] in blocked_first or any(str(part).endswith('.part') for part in rel.parts):
+    if rel.parts[0] in OUTPUT_DIR_NAMES or any(_is_temp_download_name(part) for part in rel.parts):
         raise ValueError(f'拒绝使用输出/未完成目录作为刮削源: {source_path}')
-    return source if source.is_dir() else (downloads / rel.parts[0])
+    if not source.is_dir():
+        raise ValueError(f'任务路径不是文件夹，拒绝把上级目录当作任务目录: {source_path}')
+    return source
+
+
+def _validated_member(path):
+    """Map one downloader member path into /downloads and reject output dirs."""
+    mapped = Path(_safe_download_path(path))
+    downloads = Path(DOWNLOAD_ROOT)
+    try:
+        rel = mapped.relative_to(downloads)
+    except ValueError:
+        raise ValueError(f'任务文件不在下载目录内: {path}')
+    if not rel.parts or rel.parts[0] in OUTPUT_DIR_NAMES:
+        raise ValueError(f'任务文件位于输出目录，拒绝: {path}')
+    return mapped
+
+
+def _gopeed_layout(detail):
+    meta = detail.get('meta') if isinstance(detail.get('meta'), dict) else {}
+    opts = meta.get('opts') if isinstance(meta.get('opts'), dict) else {}
+    res = meta.get('res') if isinstance(meta.get('res'), dict) else {}
+    base = str(opts.get('path') or DOWNLOAD_ROOT).rstrip('/')
+    records = res.get('files') if isinstance(res.get('files'), list) else []
+    # Gopeed: res.name is the torrent folder (multi-file); File.path is a
+    # directory inside it and File.name the basename. opts.name renames the
+    # folder (multi-file) or the file (single-file).
+    resource_folder = str(res.get('name') or '')
+    multi = len(records) > 1 or any((f or {}).get('path') for f in records)
+    folder = str(opts.get('name') or resource_folder) if (multi and resource_folder) else ''
+    selected = opts.get('selectFiles')
+    selected_set = {str(x) for x in selected} if isinstance(selected, list) and selected else None
+    members = []
+    for index, f in enumerate(records):
+        if not isinstance(f, dict):
+            continue
+        if selected_set is not None and str(index) not in selected_set:
+            continue
+        name = str(f.get('name') or '')
+        if not multi and opts.get('name'):
+            name = str(opts.get('name'))
+        parts = [p for p in (folder, str(f.get('path') or ''), name) if p]
+        if name:
+            members.append(base + '/' + '/'.join(parts))
+    if not members:
+        members = _media_candidates_from_gopeed(detail)
+    root = base + '/' + folder if folder else None
+    return root, members
+
+
+async def _task_layout_for_scrape(client, detail):
+    """Exact files owned by one downloader task, plus its own root folder.
+
+    ``root`` is None for single-file tasks or tasks without their own folder
+    (e.g. qBittorrent "no subfolder" layout); cleanup then never removes
+    directories, because the parent may be shared with other tasks.
+    """
+    root, members = None, []
+    if client == 'qbittorrent':
+        save = str(detail.get('save_path') or '').rstrip('/')
+        root = detail.get('root_path') or None
+        records = None
+        task_hash = detail.get('hash')
+        if task_hash and save:
+            records = await qbittorrent_api('torrents/files', data={'hash': task_hash})
+        if isinstance(records, list) and records:
+            for f in records:
+                if f.get('priority', 1) == 0:
+                    continue
+                name = str(f.get('name') or '').replace('\\', '/').lstrip('/')
+                if not name or '..' in name.split('/'):
+                    raise ValueError('qBittorrent 返回了无效文件路径')
+                members.append(save + '/' + name)
+        else:
+            content = detail.get('content_path') or _join_task_path(save, detail.get('name'))
+            if not content:
+                raise ValueError('qBittorrent 没有返回任务文件路径')
+            mapped = Path(_safe_download_path(content))
+            if mapped.is_dir():
+                # No file list: only accept a folder that is the task's own root.
+                if not root:
+                    raise ValueError('无法确认任务文件清单，且任务没有独立文件夹，已拒绝刮削和清理')
+                members = [str(p) for p in mapped.rglob('*') if p.is_file() and not p.is_symlink()]
+            else:
+                members = [content]
+    elif client == 'aria2':
+        bt = detail.get('bittorrent') if isinstance(detail.get('bittorrent'), dict) else {}
+        info = bt.get('info') if isinstance(bt.get('info'), dict) else {}
+        if bt.get('mode') == 'multi' and info.get('name') and detail.get('dir'):
+            root = _join_task_path(detail.get('dir'), info.get('name'))
+        for f in detail.get('files') or []:
+            if str(f.get('selected', 'true')).lower() == 'false' or not f.get('path'):
+                continue
+            members.append(str(f['path']))
+    elif client == 'gopeed':
+        root, members = _gopeed_layout(detail)
+    else:
+        raise ValueError('不支持当前下载器')
+    validated = [_validated_member(m) for m in members if m]
+    if not validated:
+        raise ValueError('没有从任务里识别到任务文件')
+    root_path = None
+    if root:
+        root_path = Path(_safe_download_path(root))
+        if root_path.exists():
+            root_path = _task_folder_for_source(str(root_path))
+        else:
+            root_path = None
+        if root_path is not None:
+            for member in validated:
+                if not _is_under(member, root_path):
+                    raise ValueError(f'任务文件不在任务文件夹内，拒绝: {member}')
+    return {'root': str(root_path) if root_path else None, 'members': [str(m) for m in validated]}
+
+
+_PART_CODE_RE = re.compile(r'(?<![A-Z0-9])([A-Z]{2,8}-\d{2,5}|FC2-*PPV-*\d{5,8}|FC2-*\d{5,8})(?!\d)')
+# What may follow the code (and an optional Chinese-subtitle marker) to mark a
+# part: -CD1 / DISC2 / PART1 / PT2 / -1 / -A / A. Letters alone are ambiguous
+# with "-C" (Chinese subtitles), so they only count as parts when a complete
+# A, B[, C…] sequence exists (see _part_groups).
+_PART_TAIL_RE = re.compile(
+    r'^(?P<ch>-CH|-C|CH)?(?:[-. ]?(?P<kind>CD|DISC|DISK|DVD|PART|PT)[-. ]?(?P<num>\d{1,2})'
+    r'|-(?P<dnum>\d{1,2})|-?(?P<letter>[A-F]))(?![A-Z0-9])'
+)
+_BARE_PART_RE = re.compile(r'^(?:.*[-_. ])?(?P<kind>CD|DISC|DISK|DVD|PART|PT)[-_. ]?(?P<num>\d{1,2})$')
+_PART_NOISE_RE = re.compile(r'(?:^|[^A-Z])(SAMPLE|TRAILER|PREVIEW)(?:[^A-Z]|$)')
+
+
+def _video_part_info(path):
+    """(group_key, family, index, base) when the file name carries a part marker."""
+    import unicodedata
+    stem = unicodedata.normalize('NFKC', Path(path).stem).upper().replace('_', '-')
+    m = _PART_CODE_RE.search(stem)
+    if m:
+        tail = _PART_TAIL_RE.match(stem[m.end():])
+        if not tail:
+            return None
+        code_key = re.sub(r'[^A-Z0-9]', '', m.group(1))
+        base = stem[:m.end()] + (tail.group('ch') or '')
+        if tail.group('letter'):
+            return (code_key, 'LETTER', ord(tail.group('letter')) - 64, base)
+        if tail.group('dnum'):
+            return (code_key, 'DASH', int(tail.group('dnum')), base)
+        return (code_key, tail.group('kind').replace('DISK', 'DISC'), int(tail.group('num')), base)
+    bare = _BARE_PART_RE.match(stem)
+    if bare:
+        return ('', bare.group('kind').replace('DISK', 'DISC'), int(bare.group('num')), '')
+    return None
+
+
+def _part_groups(videos):
+    """Complete part sets: same code + same marker style, indices exactly 1..n, n >= 2."""
+    groups = {}
+    for video in videos:
+        info = _video_part_info(video['path'])
+        if info:
+            key, family, index, base = info
+            groups.setdefault((key, family), []).append((index, base, video))
+    result = []
+    for (key, family), items in groups.items():
+        items.sort(key=lambda x: x[0])
+        indices = [i for i, _, _ in items]
+        if len(items) >= 2 and indices == list(range(1, len(items) + 1)):
+            result.append({'family': family, 'base': items[0][1], 'videos': [v for _, _, v in items]})
+    return result
+
+
+def _human_size(n):
+    return format_size(n)
+
+
+def select_main_videos(layout, ratio=None, min_bytes=None):
+    """Pick the video(s) to scrape from one task's exact member list.
+
+    1. A complete part set (cd1/cd2…, part1/part2…, -1/-2…, A/B/C…) holding
+       >= ``ratio`` of the task's bytes is scraped as a multi-part movie. Parts
+       are checked first so a short last part is never left behind as "junk".
+    2. Otherwise the single largest video must hold >= ``ratio`` of the bytes.
+    3. Anything else (two versions, a season pack, mostly non-video…) is
+       refused rather than guessed.
+    """
+    ratio = SCRAPE_MAIN_VIDEO_RATIO if ratio is None else ratio
+    min_bytes = MIN_SCRAPE_VIDEO_BYTES if min_bytes is None else min_bytes
+    total, videos = 0, []
+    for member in layout.get('members') or []:
+        item = Path(member)
+        try:
+            st = os.lstat(item)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if _is_temp_download_name(item.name):
+            raise ValueError(f'任务内还有未完成的下载文件，已拒绝刮削: {item.name}')
+        total += st.st_size
+        if item.suffix.lower() in MEDIA_EXTENSIONS:
+            videos.append({'path': str(item), 'size': st.st_size})
+    if not videos or total <= 0:
+        raise ValueError('任务内没有视频文件，已拒绝刮削和清理')
+    for video in videos:
+        video['ratio'] = round(video['size'] / total, 4)
+    videos.sort(key=lambda v: v['size'], reverse=True)
+    candidates = []
+    for group in _part_groups(videos):
+        size = sum(v['size'] for v in group['videos'])
+        noisy = any(_PART_NOISE_RE.search(Path(v['path']).stem.upper()) for v in group['videos'])
+        if not noisy and size >= ratio * total and size >= min_bytes:
+            candidates.append((size, group))
+    if candidates:
+        size, group = max(candidates, key=lambda x: x[0])
+        return {'mode': 'multi_part', 'videos': group['videos'], 'base': group['base'], 'family': group['family'],
+                'total_bytes': total, 'selected_bytes': size, 'ratio': round(size / total, 4)}
+    main = videos[0]
+    if main['size'] >= ratio * total and main['size'] >= min_bytes:
+        return {'mode': 'single', 'videos': [main], 'base': '', 'family': '',
+                'total_bytes': total, 'selected_bytes': main['size'], 'ratio': main['ratio']}
+    listing = '；'.join(f"{Path(v['path']).name} {_human_size(v['size'])} ({v['ratio'] * 100:.0f}%)" for v in videos[:5])
+    if main['size'] < min_bytes:
+        reason = f'最大的视频也小于 {_human_size(min_bytes)}'
+    else:
+        reason = f'没有单个视频或完整分段（cd1/cd2、A/B/C…）占到任务总大小的 {ratio * 100:.0f}%'
+    raise ValueError(f'{reason}，无法确定主视频，已拒绝刮削和清理。视频: {listing}')
+
+
+def _large_video_members(layout):
+    """Compatibility wrapper: the selected main video(s), largest first."""
+    try:
+        return select_main_videos(layout)['videos']
+    except ValueError:
+        return []
 
 
 def _large_video_files_in_folder(folder):
     root = Path(folder).resolve()
     if not root.exists() or not root.is_dir():
         raise ValueError(f'下载任务源文件夹不存在: {root}')
-    files = []
-    for item in root.rglob('*'):
-        try:
-            if not item.is_file():
-                continue
-            if item.suffix.lower() not in MEDIA_EXTENSIONS:
-                continue
-            if item.name.endswith('.part') or any(part in {'JAV_Sorted', 'MDC_Failed', 'toBeSorted', 'Chinese_Sorted'} for part in item.parts):
-                continue
-            size = item.stat().st_size
-            if size > MIN_SCRAPE_VIDEO_BYTES:
-                files.append((size, item))
-        except Exception:
-            continue
-    files.sort(key=lambda x: x[0], reverse=True)
-    return [{'path': str(path), 'size': size} for size, path in files]
+    members = [str(p) for p in root.rglob('*') if not any(part in OUTPUT_DIR_NAMES for part in p.parts)]
+    return _large_video_members({'members': members})
 
 
-def _cleanup_small_files_and_empty_dirs(task_folder, keep_min_bytes=MIN_SCRAPE_VIDEO_BYTES):
-    """After successful scrape, remove only small files, then remove empty dirs.
+def _cleanup_task_members(layout, keep_min_bytes=MIN_SCRAPE_VIDEO_BYTES):
+    """After a verified scrape, delete only this task's own leftover files.
 
-    Never recursively delete the task folder. If a >=4GB video remains, the folder
-    is intentionally kept for safety.
+    Never deletes files that are not members of the task, symlinks, in-progress
+    download files, subtitles, or anything >= ``keep_min_bytes`` (callers pass
+    the bytes that were *not* selected, so nothing that could be real content
+    is removed). Directories are removed only when empty and strictly inside
+    the task's own root folder.
     """
-    root = _task_folder_for_source(task_folder)
-    result = {'task_folder': str(root), 'small_files_deleted': [], 'empty_dirs_deleted': [], 'task_folder_deleted': False, 'remaining': []}
-    if not root.exists():
+    root = layout.get('root')
+    result = {'task_folder': root, 'small_files_deleted': [], 'empty_dirs_deleted': [], 'task_folder_deleted': False, 'remaining': [], 'kept': []}
+    for member in layout.get('members') or []:
+        item = Path(member)
+        try:
+            st = os.lstat(item)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            result.setdefault('errors', []).append({'path': member, 'error': str(exc)})
+            continue
+        try:
+            if not stat.S_ISREG(st.st_mode) or _is_temp_download_name(item.name) or item.suffix.lower() in SUBTITLE_EXTENSIONS or st.st_size >= keep_min_bytes:
+                result['kept'].append(member)
+                continue
+            item.unlink()
+            result['small_files_deleted'].append({'path': member, 'size': st.st_size})
+        except Exception as exc:
+            result.setdefault('errors', []).append({'path': member, 'error': str(exc)})
+    if not root:
+        result['reason'] = 'task_has_no_own_folder'
+        return result
+    root_path = Path(root)
+    if not root_path.exists():
         result['task_folder_deleted'] = True
         result['reason'] = 'already_missing'
         return result
-    for item in sorted(root.rglob('*'), key=lambda p: len(p.parts), reverse=True):
+    for dirpath, dirnames, filenames in os.walk(root_path, topdown=False, followlinks=False):
+        current = Path(dirpath)
+        if current == root_path or current.is_symlink() or not _is_under(current, root_path):
+            continue
         try:
-            if item.is_file():
-                size = item.stat().st_size
-                if size < keep_min_bytes:
-                    item.unlink()
-                    result['small_files_deleted'].append({'path': str(item), 'size': size})
-            elif item.is_dir():
-                try:
-                    item.rmdir()
-                    result['empty_dirs_deleted'].append(str(item))
-                except OSError:
-                    pass
-        except Exception as exc:
-            result.setdefault('errors', []).append({'path': str(item), 'error': str(exc)})
+            current.rmdir()
+            result['empty_dirs_deleted'].append(str(current))
+        except OSError:
+            pass
     try:
-        root.rmdir()
+        root_path.rmdir()
         result['task_folder_deleted'] = True
     except OSError:
         try:
-            result['remaining'] = [str(x) for x in root.iterdir()]
+            result['remaining'] = [str(x) for x in root_path.iterdir()]
         except Exception:
             result['remaining'] = ['<unable to list>']
     return result
+
+
+def _cleanup_small_files_and_empty_dirs(task_folder, keep_min_bytes=MIN_SCRAPE_VIDEO_BYTES):
+    """Compatibility wrapper: clean a folder that is itself a task root."""
+    root = _task_folder_for_source(task_folder)
+    members = [str(p) for p in root.rglob('*') if not p.is_dir()]
+    return _cleanup_task_members({'root': str(root), 'members': members}, keep_min_bytes)
 
 
 def _extract_code_from_path(path):
@@ -1191,8 +1796,35 @@ async def _task_detail_for_scrape(task_id):
                 if str(row.get('hash') or '').lower() == task_id.lower():
                     return client, row
     if client == 'aria2':
-        return client, await aria2_rpc('aria2.tellStatus', [task_id, ['gid','status','files','bittorrent','dir']])
+        detail = await aria2_rpc('aria2.tellStatus', [task_id, ARIA2_TASK_KEYS])
+        if isinstance(detail, dict) and not detail.get('error'):
+            return client, detail
     raise ValueError('找不到任务或不支持当前下载器')
+
+
+def _verify_scrape_result(scraper_result, source_path, output_path, source_paths=None):
+    """The scraper must have produced the final video(s) (+NFO) and moved the source(s)."""
+    result = scraper_result if isinstance(scraper_result, dict) else {}
+    out_root = Path(output_path).resolve()
+    video_path = result.get('video_path')
+    sources = list(source_paths or [source_path])
+    if len(sources) > 1 and len(result.get('video_paths') or []) != len(sources):
+        raise ValueError('刮削器没有返回全部分段的目标文件，已跳过清理')
+    if video_path:
+        for target in (result.get('video_paths') or [video_path]):
+            video = Path(target)
+            if not video.is_file() or not _is_under(video, out_root):
+                raise ValueError(f'刮削器报告成功但目标视频不存在: {target}；源文件已保留')
+        nfo_path = result.get('nfo_path')
+        if nfo_path and not Path(nfo_path).is_file():
+            raise ValueError(f'刮削器报告成功但 NFO 不存在: {nfo_path}；源文件已保留')
+    else:
+        code = _extract_code_from_path(source_path) or str(result.get('code') or '')
+        if not _scrape_output_contains_code(output_path, code):
+            raise ValueError(f'刮削器报告成功但没有在输出目录找到包含 {code or "源番号"} 的文件；源文件已保留')
+    for src in sources:
+        if Path(src).exists():
+            raise ValueError(f'刮削后源视频仍在下载目录，已跳过清理: {src}')
 
 
 async def scrape_completed_task(task_id, output_path=None):
@@ -1202,40 +1834,28 @@ async def scrape_completed_task(task_id, output_path=None):
     classification = classify_task_media(detail, client)
     if not classification['jav_scrape_eligible']:
         raise ValueError('仅允许刮削已识别的 JAV 任务；普通影视或未知类型已拒绝：' + classification['media_type_reason'])
-    folder_candidates = []
-    if client == 'gopeed':
-        media_candidates = _media_candidates_from_gopeed(detail)
-        folder_candidates = [str(_task_folder_for_source(_resolve_existing_download_source(x))) for x in media_candidates if x]
-    elif client == 'qbittorrent':
-        folder_candidates = [detail.get('root_path') or detail.get('content_path') or _join_task_path(detail.get('save_path'), detail.get('name'))]
-    elif client == 'aria2':
-        folder_candidates = [detail.get('dir')] if isinstance(detail, dict) else []
-    folders = []
-    for candidate in folder_candidates:
-        if not candidate:
-            continue
-        folder = str(_task_folder_for_source(_resolve_existing_download_source(candidate)))
-        if folder not in folders:
-            folders.append(folder)
-    if not folders:
-        raise ValueError('没有从任务里识别到可刮削的任务文件夹')
-    task_folder = folders[0]
-    large_videos = _large_video_files_in_folder(task_folder)
-    if not large_videos:
-        raise ValueError(f'任务文件夹内没有大于 4GB 的视频文件，已拒绝刮削和清理: {task_folder}')
+    layout = await _task_layout_for_scrape(client, detail)
+    selection = await asyncio.to_thread(select_main_videos, layout)
+    large_videos = selection['videos']
     source_path = large_videos[0]['path']
-    scraper_result = await scrape_single_movie(source_path, output_path)
-    code = _extract_code_from_path(source_path) or str(scraper_result.get('code') or '')
-    if not _scrape_output_contains_code(output_path, code):
-        raise ValueError(f'刮削器报告成功但没有在输出目录找到包含 {code or "源番号"} 的文件；源文件已保留')
-    cleanup = _cleanup_small_files_and_empty_dirs(task_folder)
+    source_paths = [v['path'] for v in large_videos]
+    if selection['mode'] == 'multi_part':
+        scraper_result = await scrape_single_movie(source_path, output_path, parts=source_paths, code_source=selection['base'] or None)
+    else:
+        scraper_result = await scrape_single_movie(source_path, output_path)
+    await asyncio.to_thread(_verify_scrape_result, scraper_result, source_path, output_path, source_paths)
+    # Everything not selected is at most (1 - ratio) of the task; never delete
+    # a leftover larger than that share.
+    keep_min = max(1, selection['total_bytes'] - selection['selected_bytes'] + 1)
+    cleanup = await asyncio.to_thread(_cleanup_task_members, layout, keep_min)
     task_list_removal = None
     if settings.get('scrape_remove_task_after_success'):
         task_list_removal = await delete_task(task_id, False)
     return {
-        'task_folder': task_folder,
+        'task_folder': layout.get('root'),
         'source_path': source_path,
         'large_videos': large_videos,
+        'selection': {k: v for k, v in selection.items() if k != 'videos'},
         'output_path': output_path,
         'scraper': scraper_result,
         'cleanup': cleanup,
@@ -1251,27 +1871,37 @@ async def get_code_watchlist():
 async def add_codes(raw):
     if isinstance(raw, str):
         raw = raw.replace("，", " ").replace(",", " ").split()
-    watchlist = await get_code_watchlist()
     added, existed, errors = [], [], []
-    for code in [str(x).upper().strip() for x in raw if str(x).strip()]:
-        if not CODE_RE.fullmatch(code):
-            errors.append(f"番号格式不正确：{code}")
-        elif code in watchlist:
-            existed.append(code)
-        else:
-            watchlist.append(code); added.append(code)
-    if added:
-        await save_json(WATCHLIST_FILE, watchlist)
+    wanted = [str(x).upper().strip() for x in raw if str(x).strip()]
+
+    def _apply(data):
+        watchlist = [str(x).upper() for x in data] if isinstance(data, list) else []
+        added.clear(); existed.clear(); errors.clear()
+        for code in wanted:
+            if not CODE_RE.fullmatch(code):
+                errors.append(f"番号格式不正确：{code}")
+            elif code in watchlist:
+                existed.append(code)
+            else:
+                watchlist.append(code); added.append(code)
+        return watchlist
+
+    watchlist = await update_json(WATCHLIST_FILE, [], _apply)
     return {"added": added, "existed": existed, "errors": errors, "watchlist": watchlist}
 
 
 async def remove_code(code):
     code = str(code).upper().strip()
-    watchlist = await get_code_watchlist()
-    before = len(watchlist)
-    watchlist = [x for x in watchlist if x != code]
-    await save_json(WATCHLIST_FILE, watchlist)
-    return {"removed": before != len(watchlist), "watchlist": watchlist}
+    removed = []
+
+    def _apply(data):
+        watchlist = [str(x).upper() for x in data] if isinstance(data, list) else []
+        kept = [x for x in watchlist if x != code]
+        removed.append(len(kept) != len(watchlist))
+        return kept
+
+    watchlist = await update_json(WATCHLIST_FILE, [], _apply)
+    return {"removed": bool(removed and removed[-1]), "watchlist": watchlist}
 
 
 def filter_resources(resources, min_gb=None, max_gb=None, keyword=""):
@@ -1305,8 +1935,9 @@ async def search_sukebei(code, limit=50, min_gb=None, max_gb=None, keyword=""):
         seeders = int(item.findtext(f"{NYAA_NS}seeders") or 0)
         leechers = int(item.findtext(f"{NYAA_NS}leechers") or 0)
         downloads = int(item.findtext(f"{NYAA_NS}downloads") or 0)
+        infohash = normalize_infohash(item.findtext(f"{NYAA_NS}infoHash") or "")
         size_bytes = parse_size_to_bytes(size_text)
-        items.append({"id": f"{code}-{idx}", "code": code, "title": title, "link": link, "pubDate": pub_date, "size": size_text, "size_bytes": size_bytes, "size_text": format_size(size_bytes), "seeders": seeders, "leechers": leechers, "downloads": downloads})
+        items.append({"id": f"{code}-{idx}", "code": code, "title": title, "link": link, "infohash": infohash, "pubDate": pub_date, "size": size_text, "size_bytes": size_bytes, "size_text": format_size(size_bytes), "seeders": seeders, "leechers": leechers, "downloads": downloads})
     items.sort(key=lambda x: (x["seeders"], x["size_bytes"]), reverse=True)
     return filter_resources(items[: int(limit or 50)], min_gb, max_gb, keyword)
 
@@ -1407,35 +2038,55 @@ async def wait_for_download_task(code, timeout=30, interval=2):
         await asyncio.sleep(interval)
 
 
-async def push_resource_to_downloader(link, code=None, download_client=None):
+async def push_resource_to_downloader(link, code=None, download_client=None, infohash=None):
     client = await selected_download_client(download_client)
     result = {"client": client, "pushed": None, "task_found": False, "task": None, "removed_code": False}
+    created_id = None
     if client == "gopeed":
         conn = await gopeed_connection_settings(False)
-        payload = {"req": {"url": link}}
+        payload = {"req": {"url": link}, "opt": {}}
         if conn.get("download_path"):
-            payload["opt"] = {"path": conn["download_path"]}
+            payload["opt"]["path"] = conn["download_path"]
+        # Gopeed keeps arbitrary labels on the task; used as a second marker.
+        payload["req"]["labels"] = {"creator": JAVMASTER_TASK_TAG}
         result["pushed"] = await gopeed_api("tasks", method="POST", data=payload)
+        if isinstance(result["pushed"], dict) and isinstance(result["pushed"].get("data"), str):
+            created_id = result["pushed"]["data"]
     elif client == "qbittorrent":
         conn = await qbittorrent_connection_settings(False)
-        data = {"urls": link}
+        data = {"urls": link, "tags": JAVMASTER_TASK_TAG}
         if conn.get("download_path"):
             data["savepath"] = conn["download_path"]
         result["pushed"] = await qbittorrent_api("torrents/add", method="POST", data=data)
+        # qBittorrent answers HTTP 200 "Fails." when it rejects the torrent.
+        if isinstance(result["pushed"], dict) and str(result["pushed"].get("text") or "").strip().lower().startswith("fail"):
+            result["pushed"] = {"error": "qBittorrent 拒绝了该种子（可能已存在或链接无效）"}
     elif client == "aria2":
         conn = await aria2_connection_settings(False)
         opts = {}
         if conn.get("download_path"):
             opts["dir"] = conn["download_path"]
         result["pushed"] = await aria2_rpc("aria2.addUri", [[link], opts])
+        if isinstance(result["pushed"], str):
+            created_id = result["pushed"]
     else:
         result["pushed"] = {"error": "unsupported client"}
+    pushed_ok = not (isinstance(result["pushed"], dict) and result["pushed"].get("error"))
+    if pushed_ok:
+        try:
+            await record_javmaster_task(client, task_id=created_id, infohash=infohash, link=link, code=code)
+        except Exception as exc:  # registry is best effort; never fail the push
+            print(f"⚠️ record_javmaster_task failed: {exc}")
     if code:
         task = await wait_for_download_task(code)
         result["task_found"] = bool(task)
         if task:
             meta = task.get("meta") if isinstance(task.get("meta"), dict) else {}
             result["task"] = {"id": task.get("id") or task.get("hash") or task.get("gid"), "name": task.get("name") or meta.get("name") or aria2_task_name(task)}
+            try:
+                await record_javmaster_task(client, task=task, code=code)
+            except Exception as exc:
+                print(f"⚠️ record_javmaster_task failed: {exc}")
             settings = await get_settings()
             if settings.get("auto_remove_code_after_push"):
                 removed = await remove_code(code)
@@ -1444,8 +2095,8 @@ async def push_resource_to_downloader(link, code=None, download_client=None):
 
 
 # Backward-compatible name used by existing bot/web code.
-async def push_resource_to_gopeed(link, code=None):
-    return await push_resource_to_downloader(link, code)
+async def push_resource_to_gopeed(link, code=None, infohash=None):
+    return await push_resource_to_downloader(link, code, infohash=infohash)
 
 
 async def get_resource_state():
@@ -1461,14 +2112,21 @@ async def get_resource_state():
 
 
 async def mark_home_updates_seen():
-    state = await get_resource_state()
-    code_updates = len(state.get("updates", []))
-    actress_updates = len(state.get("actress_updates", []))
-    if code_updates or actress_updates:
-        state["updates"] = []
-        state["actress_updates"] = []
-        state["updates_seen_at"] = int(time.time())
-        await save_json(RESOURCE_STATE_FILE, state)
+    counts = {}
+
+    def _apply(state):
+        if not isinstance(state, dict):
+            state = {}
+        counts["code"] = len(state.get("updates") or [])
+        counts["actress"] = len(state.get("actress_updates") or [])
+        if counts["code"] or counts["actress"]:
+            state["updates"] = []
+            state["actress_updates"] = []
+            state["updates_seen_at"] = int(time.time())
+        return state
+
+    await update_json(RESOURCE_STATE_FILE, {}, _apply)
+    code_updates, actress_updates = counts.get("code", 0), counts.get("actress", 0)
     return {"cleared": code_updates + actress_updates, "code_updates": code_updates, "actress_updates": actress_updates}
 
 
@@ -1488,37 +2146,41 @@ async def mark_actress_updates_seen(name: str | None = None):
     page. Omitting ``name`` preserves the legacy bulk-clear behavior for any
     old clients that still call the endpoint without a payload.
     """
-    items = await get_actress_watchlist()
-    cleared_items = 0
     now = int(time.time())
-    save_items = False
-    for item in items:
-        if name and not _same_actress_name(item.get("name"), name):
-            continue
-        if item.get("has_new_work"):
-            cleared_items += 1
-        for key in ("has_new_work", "new_work_title", "new_work_date", "new_work_ts"):
-            if key in item:
-                item.pop(key, None)
-                save_items = True
-    if save_items:
-        await save_actress_watchlist(items)
+    counts = {"items": 0, "updates": 0}
 
-    state = await get_resource_state()
-    updates = state.get("actress_updates", [])
-    if name:
-        remaining = [u for u in updates if not _same_actress_name(u.get("name") if isinstance(u, dict) else None, name)]
-        actress_updates = len(updates) - len(remaining)
-        if actress_updates:
+    def _apply_items(data):
+        items = data if isinstance(data, list) else []
+        counts["items"] = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if name and not _same_actress_name(item.get("name"), name):
+                continue
+            if item.get("has_new_work"):
+                counts["items"] += 1
+            for key in ("has_new_work", "new_work_title", "new_work_date", "new_work_ts"):
+                item.pop(key, None)
+        return items
+
+    await update_json(ACTRESS_WATCHLIST_FILE, [], _apply_items)
+
+    def _apply_state(state):
+        if not isinstance(state, dict):
+            state = {}
+        updates = state.get("actress_updates") or []
+        if name:
+            remaining = [u for u in updates if not _same_actress_name(u.get("name") if isinstance(u, dict) else None, name)]
+        else:
+            remaining = []
+        counts["updates"] = len(updates) - len(remaining)
+        if counts["updates"]:
             state["actress_updates"] = remaining
             state["actress_updates_seen_at"] = now
-            await save_json(RESOURCE_STATE_FILE, state)
-    else:
-        actress_updates = len(updates)
-        if actress_updates:
-            state["actress_updates"] = []
-            state["actress_updates_seen_at"] = now
-            await save_json(RESOURCE_STATE_FILE, state)
+        return state
+
+    await update_json(RESOURCE_STATE_FILE, {}, _apply_state)
+    cleared_items, actress_updates = counts["items"], counts["updates"]
     return {"cleared": cleared_items + actress_updates, "actresses": cleared_items, "actress_updates": actress_updates, "name": name}
 
 
@@ -1554,25 +2216,38 @@ def scheduler_due(settings, state, prefix):
 
 async def refresh_code_resources(code=None):
     codes = [code.upper()] if code else await get_code_watchlist()
-    state = await get_resource_state()
-    updates = []
+    results = {}
     for c in codes:
         try:
-            resources = await search_sukebei(c, limit=50)
+            results[c] = ("ok", await search_sukebei(c, limit=50))
         except Exception as exc:
-            state["codes"].setdefault(c, {})["error"] = str(exc)
-            continue
-        old_links = set(state["codes"].get(c, {}).get("links", []))
-        new_links = [r["link"] for r in resources if r.get("link")]
-        diff = [r for r in resources if r.get("link") not in old_links]
-        if old_links and diff:
-            updates.append({"code": c, "count": len(diff), "latest": diff[0], "ts": int(time.time())})
-        state["codes"][c] = {"count": len(resources), "links": new_links, "last_checked": int(time.time()), "has_resources": bool(resources), "latest_title": resources[0]["title"] if resources else ""}
-    if updates:
-        state["updates"] = (updates + state.get("updates", []))[:50]
-    state["last_auto_run"] = int(time.time())
-    await save_json(RESOURCE_STATE_FILE, state)
-    return state
+            results[c] = ("error", str(exc))
+
+    # Merge into the *current* state: searches take minutes and other writers
+    # (seen markers, actress refresh, notifications) must not be overwritten.
+    def _apply(state):
+        if not isinstance(state, dict):
+            state = {}
+        codes_state = state.setdefault("codes", {})
+        updates = []
+        for c, (kind, payload) in results.items():
+            if kind == "error":
+                codes_state.setdefault(c, {})["error"] = payload
+                continue
+            resources = payload
+            old_links = set((codes_state.get(c) or {}).get("links", []))
+            new_links = [r["link"] for r in resources if r.get("link")]
+            diff = [r for r in resources if r.get("link") not in old_links]
+            if old_links and diff:
+                updates.append({"code": c, "count": len(diff), "latest": diff[0], "ts": int(time.time())})
+            codes_state[c] = {"count": len(resources), "links": new_links, "last_checked": int(time.time()), "has_resources": bool(resources), "latest_title": resources[0]["title"] if resources else ""}
+        if updates:
+            state["updates"] = (updates + (state.get("updates") or []))[:50]
+        state["last_auto_run"] = int(time.time())
+        return state
+
+    await update_json(RESOURCE_STATE_FILE, {}, _apply)
+    return await get_resource_state()
 
 
 async def watchlist_with_resource_state():
@@ -1598,6 +2273,32 @@ async def save_actress_watchlist(items):
     await save_json(ACTRESS_WATCHLIST_FILE, items)
 
 
+# Labels that only publish compilations / "best of" releases.
+COMPILATION_CODE_PREFIXES = frozenset({"OFJE", "MIZD", "PBD", "BMW", "MKMP", "IDBD"})
+_COMPILATION_TITLE_RE = re.compile(r"(総集|全作品|BEST|ベスト|コンプリート|合集|総集編|\d+時間|\d+H|永久保存版|女優\d+人|\d{2,}人|\d{2,}名|\d{2,}発)", re.I)
+# Re-editions of an existing release (Blu-ray / remaster) are not new works.
+_REEDITION_TITLE_RE = re.compile(r"(ブルーレイ|Blu-?ray|BD版|リマスター|remaster)", re.I)
+
+
+def is_compilation_work(work):
+    if not isinstance(work, dict):
+        return False
+    if work.get("is_compilation"):
+        return True
+    prefix = re.sub(r"[^A-Z]", "", str(work.get("code") or "").upper().split("-")[0])
+    title = str(work.get("title") or "")
+    return prefix in COMPILATION_CODE_PREFIXES or bool(_COMPILATION_TITLE_RE.search(title) or _REEDITION_TITLE_RE.search(title))
+
+
+def latest_original_work(works):
+    """Newest work that is not a compilation/omnibus (falls back to the newest)."""
+    works = [w for w in (works or []) if isinstance(w, dict) and w.get("code")]
+    for work in works:
+        if not is_compilation_work(work):
+            return work
+    return works[0] if works else None
+
+
 async def refresh_actress_works(delay_seconds=3):
     """Refresh watched actresses sequentially, with a small delay between sites requests.
 
@@ -1608,7 +2309,6 @@ async def refresh_actress_works(delay_seconds=3):
     from bot import fetch_actress_works
     items = await get_actress_watchlist()
     updates = []
-    state = await get_resource_state()
     total = len(items)
     try:
         delay_seconds = max(0, float(delay_seconds or 0))
@@ -1619,52 +2319,114 @@ async def refresh_actress_works(delay_seconds=3):
         item["refresh_order"] = idx + 1
         item["last_refresh_started"] = now
         try:
-            canonical, works, matched_query, warning = await fetch_actress_works(item.get("name", ""), limit=50)
+            canonical, works, matched_query, warning = await fetch_actress_works(item.get("name", ""), limit=50, known_codes=[w.get("code") for w in (item.get("last_works") or []) if isinstance(w, dict)][:8])
             if warning or not works:
                 item["last_checked"] = int(time.time())
                 item["last_error"] = warning or "No works"
             else:
-                latest = works[0].get("code")
+                # Compilations / "best of" omnibus releases are not new works.
+                newest = latest_original_work(works) or {}
+                latest = newest.get("code")
                 old_latest = item.get("latest_seen")
+                old_date = next((w.get("date") for w in works if w.get("code") == old_latest), "") or ""
                 item["last_checked"] = int(time.time())
                 item["last_works"] = works[:50]
                 item.pop("last_error", None)
                 if latest and latest != old_latest:
-                    item["latest_seen"] = latest
-                    if old_latest:
+                    # A source change can reorder same-period works; only a work
+                    # dated on/after the previously seen one counts as new.
+                    is_newer = not old_date or (newest.get("date") or "") >= old_date
+                    if is_newer:
+                        item["latest_seen"] = latest
+                    if old_latest and is_newer:
                         item["has_new_work"] = True
                         item["new_work_ts"] = int(time.time())
-                        item["new_work_title"] = works[0].get("title") or ""
-                        item["new_work_date"] = works[0].get("date") or ""
-                        updates.append({"name": item.get("name"), "old": old_latest, "latest": latest, "work": works[0], "ts": int(time.time())})
+                        item["new_work_title"] = newest.get("title") or ""
+                        item["new_work_date"] = newest.get("date") or ""
+                        updates.append({"name": item.get("name"), "old": old_latest, "latest": latest, "work": newest, "ts": int(time.time())})
         except Exception as exc:
             item["last_checked"] = int(time.time())
             item["last_error"] = str(exc)
-        # Persist after every actress so the page can reflect refresh order and highlights.
-        await save_actress_watchlist(items)
-        if updates:
-            state["actress_updates"] = (updates + state.get("actress_updates", []))[:50]
-        state["last_actress_auto_run"] = int(time.time())
-        await save_json(RESOURCE_STATE_FILE, state)
+        # Persist after every actress so the page can reflect refresh order and
+        # highlights. Merge this one actress into the *current* file so actresses
+        # added/removed/marked seen during a long refresh are not overwritten.
+        await _merge_actress_item(item, include_new_work=bool(updates and updates[-1].get("name") == item.get("name") and updates[-1].get("_saved") is not True))
+        new_updates = [u for u in updates if u.get("_saved") is not True]
+        for u in new_updates:
+            u["_saved"] = True
+
+        def _apply_state(state, new_updates=new_updates):
+            if not isinstance(state, dict):
+                state = {}
+            if new_updates:
+                clean = [{k: v for k, v in u.items() if k != "_saved"} for u in new_updates]
+                state["actress_updates"] = (clean + (state.get("actress_updates") or []))[:50]
+            state["last_actress_auto_run"] = int(time.time())
+            return state
+
+        await update_json(RESOURCE_STATE_FILE, {}, _apply_state)
         if idx < total - 1 and delay_seconds:
             await asyncio.sleep(delay_seconds)
-    return {"checked": len(items), "updates": updates, "watchlist": items, "delay_seconds": delay_seconds}
+    for u in updates:
+        u.pop("_saved", None)
+    return {"checked": len(items), "updates": updates, "watchlist": await get_actress_watchlist(), "delay_seconds": delay_seconds}
+
+
+_ACTRESS_REFRESH_FIELDS = ("refresh_order", "last_refresh_started", "last_checked", "last_error", "last_works", "latest_seen", "has_new_work", "new_work_ts", "new_work_title", "new_work_date")
+
+
+_ACTRESS_NEW_WORK_FIELDS = ("has_new_work", "new_work_ts", "new_work_title", "new_work_date")
+
+
+async def _merge_actress_item(refreshed, include_new_work=False):
+    """Write refresh results for one actress into the current watchlist file.
+
+    New-work badges are copied only when *this* refresh found the new work, so
+    a badge the user cleared during a long refresh is not resurrected.
+    """
+    def _apply(data):
+        items = data if isinstance(data, list) else []
+        for current in items:
+            if isinstance(current, dict) and _same_actress_name(current.get("name"), refreshed.get("name")):
+                for key in _ACTRESS_REFRESH_FIELDS:
+                    if key in _ACTRESS_NEW_WORK_FIELDS and not include_new_work:
+                        continue
+                    if key in refreshed:
+                        current[key] = refreshed[key]
+                    elif key == "last_error":
+                        current.pop(key, None)
+                break
+        # Actress removed meanwhile: do not resurrect it.
+        return items
+    await update_json(ACTRESS_WATCHLIST_FILE, [], _apply)
 
 
 async def scheduler_mark_run(prefix):
-    state = await get_resource_state()
     now = scheduler_now()
-    state.setdefault("scheduler", {})[prefix] = {"last_run": int(now.timestamp()), "last_date": now.strftime("%Y-%m-%d")}
-    await save_json(RESOURCE_STATE_FILE, state)
-    return state["scheduler"][prefix]
+    mark = {"last_run": int(now.timestamp()), "last_date": now.strftime("%Y-%m-%d")}
+
+    def _apply(state):
+        if not isinstance(state, dict):
+            state = {}
+        state.setdefault("scheduler", {})[prefix] = mark
+        return state
+
+    await update_json(RESOURCE_STATE_FILE, {}, _apply)
+    return mark
 
 
 async def remove_actress(name):
     name = str(name).strip()
-    items = await get_actress_watchlist(); before = len(items)
-    items = [x for x in items if x.get("name") != name and name not in (x.get("aliases") or [])]
-    await save_actress_watchlist(items)
-    return {"removed": before != len(items), "watchlist": items}
+    removed = []
+
+    def _apply(data):
+        items = data if isinstance(data, list) else []
+        kept = [x for x in items if not (isinstance(x, dict) and (x.get("name") == name or name in (x.get("aliases") or []))) and x != name]
+        removed.append(len(kept) != len(items))
+        return kept
+
+    await update_json(ACTRESS_WATCHLIST_FILE, [], _apply)
+    return {"removed": bool(removed and removed[-1]), "watchlist": await get_actress_watchlist()}
 
 
 def filter_actress_works(works, since="", count=5):
@@ -1673,36 +2435,63 @@ def filter_actress_works(works, since="", count=5):
     return works[: max(1, min(int(count or 5), 50))]
 
 
-def find_cleanup_candidates():
-    protected_exts = (".srt", ".ass", ".ssa", ".vtt", ".nfo", ".jpg", ".jpeg", ".png", ".webp")
-    excluded_dirs = {"jav_sorted", "chinese_sorted", "tobesorted"}
+JUNK_PROTECTED_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".gif")
+JUNK_MAX_BYTES = 400 * 1024 ** 2
+
+
+async def find_cleanup_candidates():
+    """Small junk files (ads, .url, .txt …) inside *completed JAV tasks only*.
+
+    Uses each task's exact member list from the downloader instead of walking
+    the whole download tree, so other tasks, in-progress downloads and sorted
+    output folders are never candidates.
+    """
+    client = await selected_download_client()
+    tasks = await list_tasks("done", client, strict=True)
     found = []
-    for root, dirs, files in os.walk(CLEANUP_PATH):
-        dirs[:] = [d for d in dirs if d.lower() not in excluded_dirs]
-        if root.rstrip("/") == CLEANUP_PATH.rstrip("/"):
+    for task in tasks:
+        detail = task
+        if client == "gopeed" and task.get("id"):
+            full = await gopeed_api(f"tasks/{quote(str(task['id']), safe='')}")
+            detail = full.get("data") or task if isinstance(full, dict) else task
+        if not classify_task_media(detail, client).get("jav_scrape_eligible"):
             continue
-        if not re.search(r"[a-zA-Z]{2,5}-\d{3,5}", os.path.basename(root)):
+        try:
+            layout = await _task_layout_for_scrape(client, detail)
+        except Exception:
             continue
-        for f in files:
-            p = os.path.join(root, f)
-            try:
-                lower = f.lower()
-                if lower.endswith(protected_exts) or lower.endswith(".part"):
+        def _scan(members=layout["members"]):
+            out = []
+            for member in members:
+                item = Path(member)
+                try:
+                    st = os.lstat(item)
+                except OSError:
                     continue
-                if os.path.getsize(p) >= 400 * 1024 ** 2:
+                lower = item.name.lower()
+                if not stat.S_ISREG(st.st_mode) or _is_temp_download_name(lower) or lower.endswith(JUNK_PROTECTED_EXTS):
                     continue
-                found.append(p)
-            except Exception:
-                pass
+                if st.st_size >= JUNK_MAX_BYTES:
+                    continue
+                out.append(str(item))
+            return out
+        found.extend(await asyncio.to_thread(_scan))
     return sorted(set(found))
 
 
-async def clean_junk_files():
+async def clean_junk_files(paths=None):
+    """Delete junk candidates. ``paths`` (from a confirmed preview) is re-checked
+    against a fresh candidate list so a stale confirmation cannot delete
+    anything that is no longer junk."""
+    candidates = set(await find_cleanup_candidates())
+    targets = [p for p in (paths if paths is not None else candidates) if p in candidates]
     def _clean():
         deleted = []
-        for p in find_cleanup_candidates():
+        for p in targets:
             try:
-                os.remove(p); deleted.append(p)
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode) and st.st_size < JUNK_MAX_BYTES:
+                    os.remove(p); deleted.append(p)
             except Exception:
                 pass
         return deleted

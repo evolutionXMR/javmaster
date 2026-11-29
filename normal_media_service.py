@@ -18,6 +18,8 @@ SOURCE_MAP = {'/downloads': '/downloads', '/video': '/downloads', '/data': '/dow
               '/film': '/movies', '/movie': '/movies', '/movies': '/movies'}
 SOURCE_ROOTS = ['/downloads', '/shows', '/movies']
 BLOCKED = {'jav_sorted', 'mdc_failed', 'tobesorted', 'chinese_sorted'}
+# Real downloader temp suffixes only; "Dune.Part.Two.2024.mkv" is complete.
+INCOMPLETE = ('.part', '.!qb', '.aria2', '.crdownload', '.tmp', '.gopeed')
 VIDEO = {'.mkv', '.mp4', '.avi', '.mov', '.m4v', '.ts', '.m2ts', '.wmv', '.webm', '.mpg', '.mpeg'}
 SIDECARS = {'.srt', '.ass', '.ssa', '.sub', '.idx', '.vtt', '.sup'}
 SEARCHES, PREVIEWS, JOBS, ACTIVE = {}, {}, {}, {}
@@ -34,7 +36,7 @@ def map_source(value):
             relative = parts.relative_to(prefix)
             if not relative.parts:
                 raise ValueError('不能将整个下载或媒体库根目录作为刮削源')
-            if any(p.lower() in BLOCKED or p.lower().endswith(('.part', '.!qb', '.aria2')) for p in relative.parts):
+            if any(p.lower() in BLOCKED or p.lower().endswith(INCOMPLETE) for p in relative.parts):
                 raise ValueError('已整理/未完成目录不能作为刮削源')
             root = Path(SOURCE_MAP[prefix])
             candidate = root / relative
@@ -73,11 +75,19 @@ async def load_task(core, task_id):
         raise ValueError('影视刮削仅支持已识别的普通影视任务')
     name = str(detail.get('name') or '')
     entries = []
+    # task_root: the task's own top-level folder (never a shared save/category
+    # directory). It bounds source-directory pruning only, not authorization.
+    task_root = None
     if client == 'qbittorrent':
         if float(detail.get('progress', 0)) < 1:
             raise ValueError('任务尚未下载完成')
         base = str(detail.get('save_path') or '').rstrip('/')
-        boundary = map_source(detail.get('content_path') or base + '/' + _filename(name))
+        content = str(detail.get('content_path') or '').rstrip('/')
+        boundary = map_source(content or base + '/' + _filename(name))
+        # Multi-file torrents report their root folder; single-file torrents
+        # (or a no-subfolder layout, where content_path == save_path) own none.
+        if base and content.startswith(base + '/') and boundary.is_dir() and not boundary.is_symlink():
+            task_root = boundary
         records = await core.qbittorrent_api('torrents/files', data={'hash': _identity(detail)})
         for f in records:
             if f.get('priority', 1) == 0:
@@ -112,6 +122,8 @@ async def load_task(core, task_id):
         resource_folder = str(res.get('name') or '')
         folder = str(opts.get('name') or resource_folder) if resource_folder else ''
         boundary = map_source(base + '/' + _filename(folder)) if folder else None
+        if resource_folder and boundary is not None and boundary.is_dir() and not boundary.is_symlink():
+            task_root = boundary
         selected = opts.get('selectFiles')
         for index, f in enumerate(records):
             if isinstance(selected, list) and str(index) not in {str(x) for x in selected}:
@@ -127,7 +139,7 @@ async def load_task(core, task_id):
     paths, signatures = [], []
     for raw, expected, completed in entries:
         if Path(str(raw)).suffix.lower() not in VIDEO | SIDECARS:
-            if str(raw).lower().endswith(('.part', '.!qb', '.aria2')):
+            if str(raw).lower().endswith(INCOMPLETE):
                 raise ValueError('任务包含未完成文件，已拒绝刮削')
             continue
         if not completed:
@@ -146,11 +158,33 @@ async def load_task(core, task_id):
         signatures.append((str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
     if not any(Path(p).suffix.lower() in VIDEO for p in paths):
         raise ValueError('任务中没有可刮削的已完成视频')
-    # Authorize exact task directories, not whole library roots. Loose files
-    # directly under a shared root authorize only that one regular file.
-    roots = sorted({str(Path(p).parent) if str(Path(p).parent) not in SOURCE_ROOTS else p for p in paths})
+    if client == 'aria2':
+        task_root = _aria2_task_root(detail, paths)
+    if task_root is not None and (str(task_root) in SOURCE_ROOTS or str(task_root) in SOURCE_MAP.values()):
+        task_root = None
+
+    def owned(p):
+        return task_root is not None and Path(p) != task_root and Path(p).is_relative_to(task_root)
+    # Authorize exact task directories, not whole library roots. Files outside
+    # the task's own folder (loose in a shared save/category directory or a
+    # library root) authorize only that one regular file.
+    roots = sorted({str(Path(p).parent) if owned(p) else p for p in paths})
     return {'client': client, 'task_id': _identity(detail), 'name': name or Path(paths[0]).stem,
-            'files': paths, 'signature': signatures, 'source_roots': roots}
+            'files': paths, 'signature': signatures, 'source_roots': roots,
+            'task_root': str(task_root) if task_root is not None else None}
+
+
+def _aria2_task_root(detail, paths):
+    """Multi-file BitTorrent root folder named info.name, else no owned folder."""
+    bt = detail.get('bittorrent') or {}
+    name = str((bt.get('info') or {}).get('name') or '')
+    if bt.get('mode') != 'multi' or not name or PurePosixPath(name).name != name or name in ('.', '..'):
+        return None
+    common = Path(os.path.commonpath([str(Path(p).parent) for p in paths]))
+    for candidate in (common, *common.parents):
+        if candidate.name == name:
+            return candidate if candidate.is_dir() and not candidate.is_symlink() else None
+    return None
 
 
 def _prune():
@@ -322,7 +356,8 @@ async def preview(core, task_id, search_token, index):
     output = _output_root(settings, item['kind'])
     import normal_media
     metadata = await metadata_details(core, copy.deepcopy(item['candidates'][index]), item['kind'])
-    plan = await asyncio.to_thread(normal_media.build_plan, context['files'], metadata, item['kind'], output, context['source_roots'])
+    plan = await asyncio.to_thread(normal_media.build_plan, context['files'], metadata, item['kind'], output, context['source_roots'],
+                                   task_root=context.get('task_root'))
     token = secrets.token_urlsafe(24)
     PREVIEWS[token] = {'context': context, 'plan': plan, 'metadata': metadata, 'output': output,
                        'kind': item['kind'], 'created': time.monotonic()}
@@ -356,26 +391,38 @@ def _check_downloader_result(response):
 
 
 async def _stop_for_move(core, context):
-    """Stop/verify the captured task only; never resume it after moving sources."""
+    """Stop/verify the captured task only; never resume it after moving sources.
+
+    Returns True only when this call issued the pause/stop request, so a
+    failure before any source was moved can resume seeding. A failure after
+    issuing the request carries ``paused_for_move=True`` on the exception.
+    """
     client, task_id = context['client'], context['task_id']
     if client == 'qbittorrent':
         stopped = {'stoppedUP', 'pausedUP'}
-        for attempt in range(10):
-            rows = await core.qbittorrent_api('torrents/info', data={'hashes': task_id})
-            _check_downloader_result(rows)
-            row = next((r for r in rows if _same_task_id(client, _identity(r), task_id)), None) if isinstance(rows, list) else None
-            if not row or float(row.get('progress') or 0) < 1:
-                raise ValueError('下载任务已变化或未完成，拒绝移动')
-            if row.get('state') in stopped:
-                return
-            if attempt == 0:
-                response = await core.qbittorrent_api('torrents/pause', method='POST', data={'hashes': task_id})
-                if isinstance(response, dict) and '404' in str(response.get('error') or ''):
-                    response = await core.qbittorrent_api('torrents/stop', method='POST', data={'hashes': task_id})
-                _check_downloader_result(response)
-            else:
-                await asyncio.sleep(0.3)
-        raise ValueError('无法确认下载任务已停止；未移动任何源文件')
+        paused = False
+        try:
+            for attempt in range(10):
+                rows = await core.qbittorrent_api('torrents/info', data={'hashes': task_id})
+                _check_downloader_result(rows)
+                row = next((r for r in rows if _same_task_id(client, _identity(r), task_id)), None) if isinstance(rows, list) else None
+                if not row or float(row.get('progress') or 0) < 1:
+                    raise ValueError('下载任务已变化或未完成，拒绝移动')
+                if row.get('state') in stopped:
+                    return paused
+                if attempt == 0:
+                    paused = True  # resuming an already-running task is harmless
+                    response = await core.qbittorrent_api('torrents/pause', method='POST', data={'hashes': task_id})
+                    if isinstance(response, dict) and '404' in str(response.get('error') or ''):
+                        response = await core.qbittorrent_api('torrents/stop', method='POST', data={'hashes': task_id})
+                    _check_downloader_result(response)
+                else:
+                    await asyncio.sleep(0.3)
+            raise ValueError('无法确认下载任务已停止；未移动任何源文件')
+        except Exception as exc:
+            if paused:
+                exc.paused_for_move = True
+            raise
     elif client == 'aria2':
         detail = await core.aria2_rpc('aria2.tellStatus', [task_id, ['status','uploadSpeed']])
         _check_downloader_result(detail)
@@ -408,8 +455,40 @@ async def _remove_record_after_move(core, context):
         raise ValueError('下载器仍显示该任务，请手动清除任务记录（不要删除文件）')
 
 
+async def _resume_after_failed_move(core, context):
+    """Resume only the task we paused; qBittorrent 5 renamed resume to start."""
+    client, task_id = context['client'], context['task_id']
+    if client != 'qbittorrent':
+        raise ValueError('当前下载器不支持自动恢复任务')
+    response = await core.qbittorrent_api('torrents/resume', method='POST', data={'hashes': task_id})
+    if isinstance(response, dict) and '404' in str(response.get('error') or ''):
+        response = await core.qbittorrent_api('torrents/start', method='POST', data={'hashes': task_id})
+    _check_downloader_result(response)
+
+
+def _sources_touched(result):
+    return isinstance(result, dict) and bool(result.get('source_removed') or result.get('moved') or result.get('recovery_sources'))
+
+
+async def _downloader_after_failure(core, context, result):
+    """Resume seeding when no source was moved; otherwise keep the task paused."""
+    state: dict = {'paused_for_move': True, 'resumed': False, 'kept_paused': True}
+    if _sources_touched(result):
+        state['reason'] = '已有源文件被移动或待恢复，下载任务保持暂停以免重新下载/校验；请先处理 remaining_sources / recovery_sources'
+    else:
+        try:
+            await _resume_after_failed_move(core, context)
+            state.update(resumed=True, kept_paused=False, reason='未移动任何源文件，已恢复下载任务继续做种')
+        except Exception as exc:
+            state.update(resume_error=str(exc), reason='未移动任何源文件，但自动恢复下载任务失败，请手动继续')
+    result: dict = dict(result) if isinstance(result, dict) else {'moved': 0, 'source_removed': 0}
+    result['downloader_task'] = state
+    return result
+
+
 async def _run(core, item, job_id, key):
     result = None
+    paused = False
     try:
         await _unchanged(core, item['context'])
         settings = await core.get_settings()
@@ -417,7 +496,7 @@ async def _run(core, item, job_id, key):
             raise ValueError('输出设置已变化，请重新预览')
         import normal_media
         poster = await _poster(item['metadata'].get('ImageUrl'))
-        await _stop_for_move(core, item['context'])
+        paused = await _stop_for_move(core, item['context']) is True
         await _unchanged(core, item['context'])  # Revalidate after stopping and metadata retrieval.
         result = await asyncio.to_thread(normal_media.move_plan, item['plan'], poster)
         JOBS[job_id]['result'] = result
@@ -432,7 +511,13 @@ async def _run(core, item, job_id, key):
             result.setdefault('warnings', []).append('封面未下载；已保留元数据，Jellyfin 可按 Provider ID 后续补全。')
         JOBS[job_id].update(status='done', result=result)
     except Exception as exc:
-        JOBS[job_id].update(status='error', error=str(exc), result=getattr(exc, 'result', None) or result)
+        partial = getattr(exc, 'result', None) or result
+        if paused or getattr(exc, 'paused_for_move', False) is True:
+            try:
+                partial = await _downloader_after_failure(core, item['context'], partial)
+            except Exception:
+                pass  # never lose the structured move result
+        JOBS[job_id].update(status='error', error=str(exc), result=partial)
     finally:
         JOBS[job_id]['completed'] = time.monotonic()
         ACTIVE.pop(key, None)

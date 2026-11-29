@@ -1,4 +1,4 @@
-"""Move tests use synthetic files only beneath the explicitly configured TMPDIR."""
+"""Move tests use synthetic files only beneath TMPDIR (or the system temp dir)."""
 import errno
 import fcntl
 import os
@@ -12,7 +12,7 @@ import normal_media as media
 
 class NormalMediaMoveTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or tempfile.gettempdir())
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.source = self.base / "task"
@@ -28,9 +28,9 @@ class NormalMediaMoveTests(unittest.TestCase):
         path.write_bytes(data)
         return str(path)
 
-    def plan(self, files, kind="tv", metadata=None, roots=None):
+    def plan(self, files, kind="tv", metadata=None, roots=None, task_root=None):
         return media.build_plan(files, metadata or self.meta, kind,
-                                str(self.output), roots or [str(self.source)])
+                                str(self.output), roots or [str(self.source)], task_root=task_root)
 
     def assert_outputs(self, plan, contents):
         for item in plan["files"]:
@@ -164,12 +164,12 @@ class NormalMediaMoveTests(unittest.TestCase):
                     self.assertEqual(Path(video).read_bytes(), b"unrelated replacement")
                 self.assertEqual(outsider.read_bytes(), b"unrelated bytes")
                 self.assertEqual(Path(plan["files"][0]["destination"]).read_bytes(), b"synthetic video bytes")
-    def test_only_empty_authorized_task_directories_are_pruned(self):
+    def test_only_empty_directories_strictly_inside_task_root_are_pruned(self):
         video = self.file("release/Season 01/Show.S01E01.mkv")
         task = self.source / "release"
         unrelated_empty = task / "untouched-empty"
         unrelated_empty.mkdir()
-        plan = self.plan([video], roots=[str(task)])
+        plan = self.plan([video], roots=[str(task)], task_root=str(task))
         media.move_plan(plan)
         self.assertFalse((task / "Season 01").exists())
         self.assertTrue(unrelated_empty.is_dir(), "never scan/delete unrelated empty siblings")
@@ -179,9 +179,11 @@ class NormalMediaMoveTests(unittest.TestCase):
 
         second = self.file("release2/Season 02/Show.S02E01.mkv")
         second_task = self.source / "release2"
-        second_plan = self.plan([second], roots=[str(second_task)])
-        media.move_plan(second_plan)
-        self.assertFalse(second_task.exists())
+        second_plan = self.plan([second], roots=[str(second_task)], task_root=str(second_task))
+        result = media.move_plan(second_plan)
+        self.assertEqual(result["directories_pruned"], 1)
+        self.assertFalse((second_task / "Season 02").exists())
+        self.assertTrue(second_task.is_dir(), "the task root itself is never removed")
         self.assertTrue(self.source.is_dir())
     def test_cross_filesystem_copy_verifies_before_removing_sources(self):
         video = self.file("Film.mkv", b"cross device fixture" * 10000)

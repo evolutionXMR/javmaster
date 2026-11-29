@@ -197,6 +197,11 @@ http://localhost:18080
 | `DATA_DIR_HOST` | Compose 使用的宿主机数据目录 | `./data` |
 | `DOWNLOADS_HOST` | Compose 使用的宿主机下载目录 | `./downloads` |
 | `JAVBUS_BASE_URL` | 元数据来源基础地址 | `https://www.javbus.com` |
+| `SCRAPE_SOURCE_ORDER` | JAV 刮削数据源顺序 | `javdb,javbus,javlibrary` |
+| `FLARESOLVERR_URL` | FlareSolverr 地址，用于通过 JavLibrary 的 Cloudflare 验证 | Compose 中为 `http://flaresolverr:8191/v1` |
+| `SCRAPE_MAIN_VIDEO_RATIO` / `SCRAPE_MIN_VIDEO_MB` | 主视频（或完整分段 cd1/cd2、A/B/C）须占任务总大小的比例 / 最小体积 | `0.9` / `300` |
+
+**JavLibrary 与 FlareSolverr：** JavLibrary 的元数据最准确，但站点使用 Cloudflare 托管验证，单纯的 TLS 伪装无法通过。`docker-compose.example.yml` 自带一个仅内部访问的 FlareSolverr 服务：遇到验证页时由它用无头浏览器通过一次，之后复用得到的 `cf_clearance` Cookie（保存在 `DATA_DIR/cf_clearance.json`），后续请求不再经过浏览器。不需要时删除该服务即可，JavLibrary 会自动跳到下一个数据源。
 
 应用也支持按文件覆盖配置，例如：`WATCHLIST_FILE`、`ACTRESS_WATCHLIST_FILE`、`BOT_TASKS_FILE`、`JAVMASTER_SETTINGS_FILE`、`JAVMASTER_RESOURCE_STATE_FILE`。
 
@@ -420,6 +425,11 @@ Deployment-specific settings are managed through environment variables and the W
 | `DATA_DIR_HOST` | Host data volume path for Compose | `./data` |
 | `DOWNLOADS_HOST` | Host downloads volume path for Compose | `./downloads` |
 | `JAVBUS_BASE_URL` | Metadata source base URL | `https://www.javbus.com` |
+| `SCRAPE_SOURCE_ORDER` | JAV scrape source order | `javdb,javbus,javlibrary` |
+| `FLARESOLVERR_URL` | FlareSolverr endpoint used to pass JavLibrary's Cloudflare challenge | `http://flaresolverr:8191/v1` in Compose |
+| `SCRAPE_MAIN_VIDEO_RATIO` / `SCRAPE_MIN_VIDEO_MB` | Share of the task's bytes the main video (or a complete cd1/cd2, A/B/C part set) must hold / minimum size | `0.9` / `300` |
+
+**JavLibrary and FlareSolverr:** JavLibrary has the most accurate metadata but sits behind a Cloudflare managed challenge that TLS impersonation alone cannot pass. `docker-compose.example.yml` ships an internal-only FlareSolverr service: a challenge is solved once in its headless browser, then the resulting `cf_clearance` cookie (stored in `DATA_DIR/cf_clearance.json`) is reused so later requests skip the browser. Remove the service if you do not need it; JavLibrary then falls through to the next source.
 
 The app also supports per-file overrides such as `WATCHLIST_FILE`, `ACTRESS_WATCHLIST_FILE`, `BOT_TASKS_FILE`, `JAVMASTER_SETTINGS_FILE`, and `JAVMASTER_RESOURCE_STATE_FILE`.
 

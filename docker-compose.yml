@@ -9,6 +9,7 @@ services:
       - .env
     environment:
       TZ: ${TZ:-Australia/Sydney}
+      FLARESOLVERR_URL: ${FLARESOLVERR_URL:-http://flaresolverr:8191/v1}
     ports:
       - "${WEB_PORT:-18080}:18080"
     volumes:
@@ -16,3 +17,15 @@ services:
       - ${DOWNLOADS_HOST:-./downloads}:/downloads
       - ${SHOWS_HOST:-./shows}:/shows
       - ${MOVIES_HOST:-./movies}:/movies
+
+  # Headless browser that solves Cloudflare challenges (JavLibrary). Internal
+  # only: no published port; JavMaster reaches it as http://flaresolverr:8191.
+  # Remove this service (and FLARESOLVERR_URL) to disable; JavLibrary is then skipped.
+  flaresolverr:
+    image: ${FLARESOLVERR_IMAGE:-ghcr.io/flaresolverr/flaresolverr:latest}
+    container_name: ${CONTAINER_NAME:-javmaster}-flaresolverr
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: info
+      TZ: ${TZ:-Australia/Sydney}
+    mem_limit: 1g

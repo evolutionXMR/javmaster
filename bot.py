@@ -20,10 +20,59 @@ except ImportError:
     print("❌ 错误：找不到 config.py 文件，请确保它在 bot.py 同级目录下。")
     exit(1)
 
+import app_core
+
+
+def _admin_user_ids():
+    raw = os.environ.get('DISCORD_ADMIN_USER_IDS', '')
+    return {int(x) for x in re.split(r'[,\s]+', raw) if x.strip().isdigit()}
+
+
+def is_authorized(interaction: discord.Interaction) -> bool:
+    """Who may run JavMaster commands and press its buttons.
+
+    DISCORD_ADMIN_USER_IDS (comma separated) wins when set; otherwise only
+    server members with Administrator or Manage Server may use the bot.
+    """
+    admin_ids = _admin_user_ids()
+    user = interaction.user
+    if admin_ids:
+        return user.id in admin_ids
+    perms = getattr(user, 'guild_permissions', None)
+    return bool(perms and (perms.administrator or perms.manage_guild))
+
+
+async def _deny(interaction: discord.Interaction):
+    msg = '⛔ 你没有权限使用 JavMaster。'
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
+
+
+class GuardedTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if is_authorized(interaction):
+            return True
+        await _deny(interaction)
+        return False
+
+
+class GuardedView(discord.ui.View):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if is_authorized(interaction):
+            return True
+        await _deny(interaction)
+        return False
+
+
 class DownloadBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())
-        self.tree = app_commands.CommandTree(self)
+        self.tree = GuardedTree(self)
 
     async def setup_hook(self):
         await self.tree.sync()
@@ -36,38 +85,12 @@ class DownloadBot(discord.Client):
 bot = DownloadBot()
 
 # --- 异步数据读写辅助 ---
-async def load_json(filepath):
-    def _load():
-        if os.path.exists(filepath):
-            try:
-                with open(filepath, 'r', encoding='utf-8') as f: return json.load(f)
-            except: pass
-        return []
-    return await asyncio.to_thread(_load)
+# Shared with the Web UI: atomic writes + one process-wide lock (app_core).
+async def load_json(filepath, default=None):
+    return await app_core.load_json(filepath, default)
 
 async def save_json(filepath, data):
-    def _save():
-        os.makedirs(os.path.dirname(filepath), exist_ok=True)
-        with open(filepath, 'w', encoding='utf-8') as f: json.dump(data, f, indent=4)
-    await asyncio.to_thread(_save)
-
-# --- 异步 API 接口与工具 ---
-async def gopeed_api(endpoint, method='GET', data=None):
-    url = f"{GOPEED_URL}/{endpoint}"
-    headers = {'X-Api-Token': GOPEED_TOKEN, 'Content-Type': 'application/json'}
-    async with aiohttp.ClientSession() as session:
-        try:
-            if method == 'GET':
-                async with session.get(url, headers=headers, timeout=10) as resp: return await resp.json()
-            elif method == 'POST':
-                async with session.post(url, headers=headers, json=data, timeout=10) as resp: return await resp.json()
-            elif method == 'DELETE':
-                async with session.delete(url, headers=headers, timeout=10) as resp:
-                    if resp.status in [200, 204]:
-                        try: return await resp.json()
-                        except: return {"code": 0}
-                    return {"error": f"HTTP {resp.status}"}
-        except Exception as e: return {"error": str(e)}
+    await app_core.save_json(filepath, data)
 
 def parse_size_to_bytes(size_str):
     match = re.search(r"([\d\.]+)\s*([KMGT])", size_str, re.I)
@@ -117,7 +140,7 @@ NAME_ALIAS_VARIANTS = {
 }
 
 COMPILATION_PATTERNS = re.compile(
-    r'(総集|全作品|BEST|ベスト|complete|コンプリート|合集|総集編|\d+時間|\d+H|永久保存版)',
+    r'(総集|全作品|BEST|ベスト|complete|コンプリート|合集|総集編|\d+時間|\d+H|永久保存版|女優\d+人|\d{2,}人(?:収録|出演|全員)?$|\d{2,}名)',
     re.I
 )
 
@@ -159,7 +182,7 @@ def strip_tags(raw: str) -> str:
 def source_order_for_actress():
     order = []
     for item in re.split(r'[,\s]+', (METADATA_SOURCE_ORDER or 'fanza,javdb,javbus').lower()):
-        if item in {'avwikidb', 'r18dev', 'fanza', 'dmm', 'javdb', 'javbus'} and item not in order:
+        if item in {'avwikidb', 'r18dev', 'fanza', 'dmm', 'javdb', 'javbus', 'javlibrary'} and item not in order:
             order.append(item)
     return order or ['avwikidb', 'r18dev', 'fanza', 'javdb', 'javbus']
 
@@ -481,24 +504,35 @@ def merge_works(existing, new_items):
     return works
 
 
-async def fetch_actress_works(query: str, limit: int = 5):
-    """Return (canonical_name, works, matched_query, warning)."""
+async def fetch_actress_works(query: str, limit: int = 5, known_codes=None):
+    """Return (canonical_name, works, matched_query, warning).
+
+    ``known_codes`` (e.g. codes cached in the watchlist) help resolve the
+    actress on JavLibrary, which has no name search.
+    """
     query = normalize_actress_query(query)
     if not query:
         return None, [], None, '名字不能为空。'
 
+    import jav_scraper
     matches = []
+    javlibrary_cache = {}
     headers_fanza = {**javbus_headers(), 'Cookie': 'age_check_done=1; ckcy=1', 'Referer': FANZA_BASE_URL.rstrip('/') + '/'}
     async with aiohttp.ClientSession() as session:
         for variant in actress_query_variants(query):
-            combined = []
+            per_source = {}
             canonical = variant
-            for source in source_order_for_actress():
+            canonical_set = False
+            order = source_order_for_actress()
+            for source in order:
                 try:
+                    if source == 'javlibrary':
+                        continue  # needs codes from the other sources; handled below
                     if source == 'avwikidb':
                         canonical_from_source, works = await fetch_avwikidb_works(session, variant)
                         if works and canonical_from_source:
                             canonical = canonical_from_source
+                            canonical_set = True
                     elif source == 'r18dev':
                         works = await fetch_r18dev_works(session, variant)
                     elif source in {'fanza', 'dmm'}:
@@ -531,7 +565,31 @@ async def fetch_actress_works(query: str, limit: int = 5):
                 except Exception:
                     works = []
                 if works:
-                    combined = merge_works(combined, works)
+                    per_source[source] = works
+            if 'javlibrary' in order:
+                seen_codes = []
+                for works in per_source.values():
+                    for w in sorted(works, key=lambda x: x.get('date') or '', reverse=True):
+                        c = w.get('code')
+                        if c and c not in seen_codes and not w.get('is_compilation'):
+                            seen_codes.append(c)
+                codes = seen_codes[:4] + [c for c in (known_codes or []) if c and c not in seen_codes][:4]
+                names = list(dict.fromkeys([variant, query, canonical]))
+                cache_key = tuple(sorted(jav_scraper._name_key(n) for n in names))
+                if cache_key not in javlibrary_cache:
+                    javlibrary_cache[cache_key] = await jav_scraper.fetch_javlibrary_actress_works(names, codes)
+                star_name, jl_works = javlibrary_cache[cache_key]
+                if jl_works:
+                    for w in jl_works:
+                        w['is_compilation'] = bool(COMPILATION_PATTERNS.search(w.get('title') or ''))
+                    per_source['javlibrary'] = jl_works
+                    if star_name and not canonical_set:
+                        canonical = star_name
+            combined = []
+            # Merge in configured priority: earlier sources win per-field.
+            for source in order:
+                if per_source.get(source):
+                    combined = merge_works(combined, per_source[source])
             if combined:
                 first_date = combined[0].get('date') or '0000-00-00'
                 matches.append((first_date, canonical, combined[:limit], variant))
@@ -568,14 +626,11 @@ async def add_code_to_watchlist(code: str):
     code = (code or '').upper().strip()
     if not CODE_RE.fullmatch(code):
         return False, f"番号格式不正确：{code}"
-    watchlist = await load_json(WATCHLIST_FILE)
-    if not isinstance(watchlist, list):
-        watchlist = []
-    normalized = [str(c).upper() for c in watchlist]
-    if code in normalized:
+    res = await app_core.add_codes([code])
+    if res.get('existed'):
         return False, f"`{code}` 已经在番号 watchlist 里。"
-    watchlist.append(code)
-    await save_json(WATCHLIST_FILE, watchlist)
+    if res.get('errors'):
+        return False, res['errors'][0]
     return True, f"✅ 已加入番号 watchlist：`{code}`"
 
 
@@ -598,29 +653,52 @@ def chunk_messages(header, sections, limit=1900):
     return messages
 
 # --- 视图 UI 类 ---
-class TaskDeleteView(discord.ui.View):
+class TaskDeleteView(GuardedView):
     def __init__(self, tasks):
         super().__init__(timeout=120)
         for t in tasks[:25]:
             name = t.get('name', 'Unknown')
             short_name = name[:15] + "..." if len(name) > 15 else name
-            btn = discord.ui.Button(label=f"🗑️ 删 {short_name}", style=discord.ButtonStyle.danger, custom_id=f"del_{t.get('id')}")
+            btn = discord.ui.Button(label=f"🗑️ 删 {short_name}", style=discord.ButtonStyle.danger, custom_id=f"del_{t.get('id')}"[:100])
             btn.callback = self.make_callback(t.get('id'), name)
             self.add_item(btn)
 
     def make_callback(self, task_id, full_name):
         async def callback(interaction: discord.Interaction):
             for child in self.children:
-                if child.custom_id == f"del_{task_id}":
+                if getattr(child, 'custom_id', None) == f"del_{task_id}"[:100]:
                     child.disabled = True
                     child.style = discord.ButtonStyle.secondary
                     child.label = "已删除"
             await interaction.response.edit_message(view=self)
-            await gopeed_api(f"tasks/{task_id}?force=true", method="DELETE")
+            res = await app_core.delete_task(task_id, True)
+            if isinstance(res, dict) and res.get('error'):
+                return await interaction.followup.send(f"❌ 删除失败: **{full_name}** ({res.get('error')})", ephemeral=True)
             await interaction.followup.send(f"✅ 已强制删除任务并清理本地文件: **{full_name}**", ephemeral=True)
         return callback
 
-class SeekAddCodeView(discord.ui.View):
+async def addable_works(works):
+    """Works that may still be added to the code watchlist: not already in
+    Jellyfin and not already downloaded (same rule as the actress page)."""
+    codes = [str(w.get('code') or '').upper() for w in works if w.get('code')]
+    try:
+        jf = await app_core.jellyfin_codes_presence(codes)
+    except Exception:
+        jf = {}
+    try:
+        dl = await app_core.download_codes_presence(codes)
+    except Exception:
+        dl = {}
+    out = []
+    for w in works:
+        code = str(w.get('code') or '').upper()
+        if (jf.get(code) or {}).get('in_jellyfin') or (dl.get(code) or {}).get('download_done'):
+            continue
+        out.append(w)
+    return out
+
+
+class SeekAddCodeView(GuardedView):
     def __init__(self, works):
         super().__init__(timeout=300)
         seen = set()
@@ -652,7 +730,7 @@ class SeekAddCodeView(discord.ui.View):
                 await interaction.response.send_message(msg, ephemeral=True)
         return callback
 
-class CleanConfirmView(discord.ui.View):
+class CleanConfirmView(GuardedView):
     def __init__(self, files_to_delete):
         super().__init__(timeout=60)
         self.files_to_delete = files_to_delete
@@ -661,14 +739,9 @@ class CleanConfirmView(discord.ui.View):
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
         for child in self.children: child.disabled = True
         await interaction.response.edit_message(content="⏳ 正在清理中...", view=self)
-        def _do_clean():
-            count = 0
-            for f in self.files_to_delete:
-                try: os.remove(f); count += 1
-                except: pass
-            return count
-        deleted_count = await asyncio.to_thread(_do_clean)
-        await interaction.edit_original_response(content=f"✅ 清理完成！删除了 **{deleted_count}** 个文件。", view=None)
+        # Re-validated against a fresh candidate list inside app_core.
+        result = await app_core.clean_junk_files(self.files_to_delete)
+        await interaction.edit_original_response(content=f"✅ 清理完成！删除了 **{result.get('deleted_count', 0)}** 个文件。", view=None)
 
     @discord.ui.button(label="取消", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -678,10 +751,9 @@ class CleanConfirmView(discord.ui.View):
 # ================= 核心业务逻辑 =================
 
 async def perform_nyaa_check():
-    watchlist = await load_json(WATCHLIST_FILE)
+    watchlist = await app_core.get_code_watchlist()
     if not watchlist: return 0, ["列表为空。"]
-    bot_tasks = await load_json(BOT_TASKS_FILE)
-    if isinstance(bot_tasks, list): bot_tasks = {tid: "" for tid in bot_tasks}
+    new_bot_tasks = {}
 
     pushed, logs = 0, []
     successful_codes = [] 
@@ -699,9 +771,10 @@ async def perform_nyaa_check():
                     for item in root.findall('./channel/item'):
                         title = item.find('title').text if item.find('title') is not None else ""
                         link = item.find('link').text
-                        size_node, seeders = None, 0
+                        size_node, seeders, infohash = None, 0, ''
                         for child in item:
                             if child.tag.endswith('size'): size_node = child
+                            elif child.tag.endswith('infoHash'): infohash = (child.text or '').strip()
                             elif child.tag.endswith('seeders'):
                                 try: seeders = int(child.text)
                                 except: pass
@@ -711,20 +784,20 @@ async def perform_nyaa_check():
                             if 'offkab' in title_lower: score += 10000
                             if '[fhd]' in title_lower or '[fhdc]' in title_lower: score += 1000
                             score += seeders
-                            candidates.append({'title': title, 'link': link, 'size_text': size_node.text, 'score': score, 'seeders': seeders})
+                            candidates.append({'title': title, 'link': link, 'size_text': size_node.text, 'score': score, 'seeders': seeders, 'infohash': infohash})
                     
                     if candidates:
                         candidates.sort(key=lambda x: x['score'], reverse=True)
                         best_match = candidates[0]
                         # Use app_core so scheduled / manual Discord checks share the same
                         # Gopeed URL, token, and download path from the Web settings page.
-                        import app_core
-                        res = await app_core.push_resource_to_gopeed(best_match['link'], code)
+                        res = await app_core.push_resource_to_gopeed(best_match['link'], code, infohash=best_match.get('infohash'))
                         pushed_resp = res.get('pushed') if isinstance(res, dict) else res
-                        pushed_ok = isinstance(pushed_resp, dict) and pushed_resp.get('code') == 0
+                        # Gopeed answers {"code": 0}, qBittorrent {"ok": True}, Aria2 a gid string.
+                        pushed_ok = (isinstance(pushed_resp, dict) and (pushed_resp.get('code') == 0 or pushed_resp.get('ok') is True)) or (isinstance(pushed_resp, str) and bool(pushed_resp))
                         task_found = bool(res.get('task_found')) if isinstance(res, dict) else False
                         task = res.get('task') if isinstance(res, dict) and isinstance(res.get('task'), dict) else {}
-                        task_id = task.get('id') or (pushed_resp.get('data') if isinstance(pushed_resp, dict) else None)
+                        task_id = task.get('id') or (pushed_resp.get('data') if isinstance(pushed_resp, dict) and isinstance(pushed_resp.get('data'), str) else None)
 
                         # app_core.push_resource_to_gopeed() returns a wrapper:
                         # {"pushed": <Gopeed API response>, "task_found": bool, ...}.
@@ -732,7 +805,7 @@ async def perform_nyaa_check():
                         # successful Gopeed pushes as failures. Treat either a successful POST
                         # or a verified Gopeed task as success.
                         if pushed_ok or task_found:
-                            bot_tasks[task_id or code] = code
+                            new_bot_tasks[task_id or code] = code
                             tag_info = []
                             if 'offkab' in best_match['title'].lower(): tag_info.append("offkab")
                             if '[fhd]' in best_match['title'].lower() or '[fhdc]' in best_match['title'].lower(): tag_info.append("FHD")
@@ -749,10 +822,20 @@ async def perform_nyaa_check():
                     else: logs.append(f"🔍 `{code}`: 无符合 >4GB 的资源")
             except Exception as e: logs.append(f"❌ `{code}`: 检查出错 ({e})")
                 
-    await save_json(BOT_TASKS_FILE, bot_tasks)
+    # Merge into the current files: the check can take minutes and the Web UI
+    # may have added/removed codes meanwhile.
+    if new_bot_tasks:
+        def _merge_tasks(data):
+            if isinstance(data, list):
+                data = {tid: "" for tid in data}
+            if not isinstance(data, dict):
+                data = {}
+            data.update(new_bot_tasks)
+            return data
+        await app_core.update_json(BOT_TASKS_FILE, {}, _merge_tasks)
     if successful_codes:
-        watchlist = [c for c in watchlist if c not in successful_codes]
-        await save_json(WATCHLIST_FILE, watchlist)
+        done = {c.upper() for c in successful_codes}
+        await app_core.update_json(WATCHLIST_FILE, [], lambda data: [c for c in (data if isinstance(data, list) else []) if str(c).upper() not in done])
     return pushed, logs
 
 # ================= 定时与指令 =================
@@ -773,14 +856,18 @@ async def send_code_check_report(pushed, logs, title=None):
 @tasks.loop(minutes=1)
 async def code_search_scheduler():
     """Settings-driven replacement for the old hardcoded 02:00 bot check."""
-    import app_core
-    settings = await app_core.get_settings()
-    state = await app_core.get_resource_state()
-    if not app_core.scheduler_due(settings, state, "code_search"):
-        return
-    pushed, logs = await perform_nyaa_check()
-    await app_core.scheduler_mark_run("code_search")
-    await send_code_check_report(pushed, logs)
+    # An uncaught exception would stop discord.ext.tasks loops for good.
+    try:
+        settings = await app_core.get_settings()
+        state = await app_core.get_resource_state()
+        if not app_core.scheduler_due(settings, state, "code_search"):
+            return
+        # Mark first so a crash mid-check does not re-run it every minute.
+        await app_core.scheduler_mark_run("code_search")
+        pushed, logs = await perform_nyaa_check()
+        await send_code_check_report(pushed, logs)
+    except Exception as exc:
+        print(f"⚠️ code_search_scheduler error: {exc!r}")
 
 
 @code_search_scheduler.before_loop
@@ -806,17 +893,19 @@ def format_download_completion_message(client, rows):
 
 @tasks.loop(minutes=1)
 async def download_completion_scheduler():
-    import app_core
-    settings = await app_core.get_settings()
-    if not settings.get("download_completion_notify_enabled", True):
-        return
-    result = await app_core.check_download_completion_notifications()
-    rows = result.get("new") or []
-    if not rows:
-        return
-    channel = bot.get_channel(REPORT_CHANNEL_ID)
-    if channel:
-        await channel.send(format_download_completion_message(result.get("client"), rows))
+    try:
+        settings = await app_core.get_settings()
+        if not settings.get("download_completion_notify_enabled", True):
+            return
+        result = await app_core.check_download_completion_notifications()
+        rows = result.get("new") or []
+        if not rows:
+            return
+        channel = bot.get_channel(REPORT_CHANNEL_ID)
+        if channel:
+            await channel.send(format_download_completion_message(result.get("client"), rows))
+    except Exception as exc:
+        print(f"⚠️ download_completion_scheduler error: {exc!r}")
 
 
 @download_completion_scheduler.before_loop
@@ -843,20 +932,18 @@ async def add_code(interaction: discord.Interaction, code: str):
 @bot.tree.command(name="remove", description="批量移除代号")
 async def remove_code(interaction: discord.Interaction, code: str):
     codes = code.upper().replace('，', ' ').replace(',', ' ').split()
-    watchlist = await load_json(WATCHLIST_FILE)
     removed, not_found = [], []
     for c in codes:
-        if c in watchlist: watchlist.remove(c); removed.append(c)
-        else: not_found.append(c)
-    await save_json(WATCHLIST_FILE, watchlist)
+        res = await app_core.remove_code(c)
+        (removed if res.get('removed') else not_found).append(c)
     msg = f"✅ 移除: `{' '.join(removed)}`" if removed else ""
     if not_found: msg += f"\n❌ 缺席: `{' '.join(not_found)}`"
-    await interaction.response.send_message(msg)
+    await interaction.response.send_message(msg or "没有可移除的番号。")
 
 @bot.tree.command(name="list", description="显示监控列表")
 async def list_codes(interaction: discord.Interaction):
-    watchlist = await load_json(WATCHLIST_FILE)
-    await interaction.response.send_message(f"**监控中:**\n" + "\n".join(f"- `{c}`" for c in watchlist) if watchlist else "列表为空")
+    watchlist = await app_core.get_code_watchlist()
+    await interaction.response.send_message((f"**监控中:**\n" + "\n".join(f"- `{c}`" for c in watchlist))[:1990] if watchlist else "列表为空")
 
 @bot.tree.command(name="check", description="手动执行择优检查")
 async def check_nyaa(interaction: discord.Interaction):
@@ -876,7 +963,7 @@ async def watch_actress(interaction: discord.Interaction, name: str):
     for item in watchlist:
         aliases = set(item.get('aliases', [])) | {item.get('name')}
         if canonical in aliases or normalize_actress_query(name) in aliases:
-            latest = works[0]['code'] if works else item.get('latest_seen')
+            latest = (app_core.latest_original_work(works) or {}).get('code') if works else item.get('latest_seen')
             item['latest_seen'] = item.get('latest_seen') or latest
             if normalize_actress_query(name) not in item['aliases']:
                 item['aliases'].append(normalize_actress_query(name))
@@ -885,7 +972,7 @@ async def watch_actress(interaction: discord.Interaction, name: str):
                 f"⚠️ `{canonical}` 已在女优 watchlist。当前最新识别：`{latest}`"
             )
 
-    latest_seen = works[0]['code'] if works else None
+    latest_seen = (app_core.latest_original_work(works) or {}).get('code') if works else None
     watchlist.append({
         'name': canonical,
         'aliases': sorted(set([canonical, normalize_actress_query(name), matched_query])),
@@ -916,7 +1003,7 @@ async def seek_actress(interaction: discord.Interaction, name: str | None = None
         if not watchlist:
             return await interaction.followup.send("女优 watchlist 为空。请先用 `/watch name:女优名` 添加。")
         for item in watchlist[:MAX_SEEK_ACTRESSES]:
-            canonical, works, matched_query, warning = await fetch_actress_works(item['name'], limit=count)
+            canonical, works, matched_query, warning = await fetch_actress_works(item['name'], limit=count, known_codes=[w.get('code') for w in (item.get('last_works') or []) if isinstance(w, dict)][:8])
             if warning:
                 targets.append((item['name'], [], '匹配失败'))
             else:
@@ -930,125 +1017,58 @@ async def seek_actress(interaction: discord.Interaction, name: str | None = None
             await interaction.followup.send(f"{prefix}### {canonical}\n❌ 没有拉到作品。")
             continue
         selected = works[:count]
+        addable = await addable_works(selected)
         body = '\n'.join(format_work_line(w) for w in selected)
         msg = f"{prefix}### {canonical}  最新 {min(count, len(selected))} 部\n匹配：`{matched_query}`\n{body}\n\n点下面按钮可把对应番号加入 `/add` 使用的番号 watchlist。"
-        await interaction.followup.send(msg[:1900], view=SeekAddCodeView(selected))
+        await interaction.followup.send(msg[:1900], view=SeekAddCodeView(addable) if addable else None)
 
 @bot.tree.command(name="dlist", description="下载进度与管理")
 async def dlist(interaction: discord.Interaction):
     await interaction.response.defer()
-    res = await gopeed_api('tasks?status=running')
-    tasks_list = res.get('data', [])
-    if not tasks_list: return await interaction.followup.send("无运行中任务。")
+    try:
+        rows = await app_core.task_display_rows("running", strict=True)
+    except Exception as exc:
+        return await interaction.followup.send(f"❌ 无法连接下载器: {exc}")
+    if not rows: return await interaction.followup.send("无运行中任务。")
     msg = ["**📥 下载中:**"]
-    for t in tasks_list:
-        task_id = t.get('id')
-        d = (await gopeed_api(f"tasks/{task_id}")).get('data', {})
-        stats = (await gopeed_api(f"tasks/{task_id}/stats")).get('data', {}) if task_id else {}
-        progress = d.get('progress', {})
-        meta = d.get('meta', {})
-        total_size = (meta.get('res', {}) or {}).get('size') or (t.get('meta', {}).get('res', {}) or {}).get('size') or 0
-        downloaded = progress.get('downloaded', 0)
-        prog = (downloaded / total_size * 100) if total_size else 0
-        active_peers = stats.get('activePeers', 0)
-        total_peers = stats.get('totalPeers', 0)
-        name = (t.get('name') or d.get('name') or '未命名任务')[:60]
+    for r in rows[:25]:
         msg.append(
-            f"• **{name}** - {prog:.1f}% | ↓ {format_size(progress.get('speed', 0))}/s | "
-            f"↑ {format_size(progress.get('uploadSpeed', 0))}/s | 已下 {format_size(downloaded)} / {format_size(total_size)} | "
-            f"{active_peers}/{total_peers}"
+            f"• **{str(r.get('name') or '未命名任务')[:60]}** - {r.get('progress', 0)}% | ↓ {r.get('download_speed_text', '')} | "
+            f"↑ {r.get('upload_speed_text', '')} | 已下 {r.get('downloaded_text', '')} / {r.get('total_size_text', '')} | "
+            f"{r.get('active_peers', 0)}/{r.get('total_peers', 0)}"
         )
-    await interaction.followup.send("\n".join(msg), view=TaskDeleteView(tasks_list))
+    await interaction.followup.send("\n".join(msg)[:1990], view=TaskDeleteView(rows))
 
 @bot.tree.command(name="done", description="最近完成的任务")
 async def ddone(interaction: discord.Interaction):
     await interaction.response.defer()
-    res = await gopeed_api('tasks?status=done')
+    try:
+        tasks_done = await app_core.list_tasks("done", strict=True)
+    except Exception as exc:
+        return await interaction.followup.send(f"❌ 无法连接下载器: {exc}")
     msg = ["**✅ 最近完成:**"]
-    for t in res.get('data', [])[:15]: msg.append(f"• {t.get('name')}")
-    await interaction.followup.send("\n".join(msg) if len(msg)>1 else "无完成记录")
+    for t in tasks_done[:15]:
+        msg.append(f"• {app_core._download_task_label(t)}")
+    await interaction.followup.send("\n".join(msg)[:1990] if len(msg) > 1 else "无完成记录")
 
-@bot.tree.command(name="clean", description="精准清理：基于已完成任务匹配文件夹，并避开归档目录")
+@bot.tree.command(name="clean", description="精准清理：只清理已完成 JAV 任务自身的小文件，避开归档目录")
 async def clean_tasks(interaction: discord.Interaction):
     await interaction.response.defer()
-    
-    # 1. 取得 Gopeed 已下载完成的列表
-    res = await gopeed_api('tasks?status=done')
-    if 'error' in res: 
-        return await interaction.followup.send("❌ 无法连接到 Gopeed API。")
-        
-    done_tasks = res.get('data', [])
-    if not done_tasks:
-        return await interaction.followup.send("✅ Gopeed 目前没有已完成的任务。")
+    try:
+        # Exact member files of completed JAV tasks only (see app_core).
+        files = await app_core.find_cleanup_candidates()
+    except Exception as exc:
+        return await interaction.followup.send(f"❌ 无法连接下载器: {exc}")
+    if not files:
+        return await interaction.followup.send("✅ 干净得很！已完成任务里没有发现垃圾文件。")
 
-    bot_tasks = await load_json(BOT_TASKS_FILE)
-    if isinstance(bot_tasks, list): bot_tasks = {tid: "" for tid in bot_tasks}
-        
-    def _find_junk():
-        to_del = []
-        # 需要避开的文件夹名称 (统一用小写进行防呆匹配)
-        excluded_dirs = ['javsorted', 'chinese_sorted', '国产']
-        # 坚决不碰的元数据白名单
-        protected_exts = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.nfo', '.srt', '.ass', '.vtt')
-        
-        for t in done_tasks:
-            task_name = t.get('name', '')
-            task_id = t.get('id')
-            
-            # 2. 取得番号 (优先从数据库拿，拿不到就用正则从名字里硬抠)
-            code = bot_tasks.get(task_id, '')
-            if not code:
-                match = re.search(r'[a-zA-Z]{2,5}-\d{3,4}', task_name)
-                if match: code = match.group(0)
-            
-            if not code or len(code) < 3:
-                continue
-                
-            code_lower = code.lower()
-            
-            # 3. 去 NAS 里找对应的文件夹
-            for root, dirs, files in os.walk(CLEANUP_PATH):
-                # 【核心优化】：动态修剪目录树，只要遇到这几个名字的文件夹，直接跳过，根本不进去扫描！
-                dirs[:] = [d for d in dirs if d.lower() not in excluded_dirs]
-                
-                # 只处理子文件夹，不处理根目录
-                if root.rstrip('/') == CLEANUP_PATH.rstrip('/'):
-                    continue
-                    
-                # 找到了名字包含这个番号的文件夹！
-                if code_lower in os.path.basename(root).lower():
-                    # 4. 找到不是“主要视频”的文件并列入删除清单
-                    for f in files:
-                        p = os.path.join(root, f)
-                        try:
-                            f_lower = f.lower()
-                            # 保护伞：剧照/字幕/NFO 绝对不删
-                            if f_lower.endswith(protected_exts):
-                                continue
-                            # 主要视频判定：大于 400MB 的正片绝对不删
-                            if os.path.getsize(p) >= 400 * 1024**2:
-                                continue 
-                            
-                            # 剩下的杂鱼文件（几十MB的广告MP4、网址快捷方式、txt等），全部拉出来
-                            if p not in to_del:
-                                to_del.append(p)
-                        except Exception:
-                            pass
-                            
-        return list(set(to_del))
-
-    files = await asyncio.to_thread(_find_junk)
-    if not files: 
-        return await interaction.followup.send("✅ 干净得很！刚下载完的任务文件夹里没有发现垃圾文件。")
-        
     preview = "\n".join([os.path.basename(f) for f in files[:10]])
     if len(files) > 10: preview += f"\n...及其他 {len(files)-10} 个文件"
-    
-    warning_msg = f"⚠️ **精准扫描完成！在下载文件夹中揪出 {len(files)} 个杂鱼文件，确认删除？**\n```text\n{preview}\n```"
-    await interaction.followup.send(warning_msg, view=CleanConfirmView(files))
-    
-    
-  
+
+    warning_msg = f"⚠️ **精准扫描完成！在已完成任务中揪出 {len(files)} 个杂鱼文件，确认删除？**\n```text\n{preview}\n```"
+    await interaction.followup.send(warning_msg[:1990], view=CleanConfirmView(files))
+
+
 @bot.event
 async def on_ready(): print(f'✅ {bot.user} 已上线')
 

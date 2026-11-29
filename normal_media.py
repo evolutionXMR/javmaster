@@ -48,6 +48,13 @@ from typing import Literal
 
 _VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".webm", ".mpg", ".mpeg"}
 _SUBTITLE = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup"}
+# Downloader temporary suffixes. Only the real (last) suffix of a path
+# component counts: "Dune.Part.Two.2024.mkv" is a complete video.
+_INCOMPLETE = {".part", ".!qb", ".aria2", ".crdownload", ".tmp", ".gopeed"}
+# Extras are recognised by a dedicated folder or a trailing stem token only;
+# a title merely containing the word ("Trailer.Park.Boys") is main media.
+_EXTRA_DIRS = {"sample", "samples", "trailer", "trailers", "extra", "extras", "featurette", "featurettes"}
+_EXTRA_STEM = re.compile(r"(?i)(?:^|[ ._-])(?:sample|trailer|featurette|extra)s?$")
 MAX_NFO_BYTES = 256 * 1024
 MAX_POSTER_BYTES = 10 * 1024 * 1024
 
@@ -284,7 +291,7 @@ def _nfo(tag, title, year, ids, overview="", season=None, episode=None, premiere
 
 
 def build_plan(files: list[str], metadata: dict, kind: Literal["tv", "movie"],
-               output_root: str, allowed_source_roots: list[str]) -> dict:
+               output_root: str, allowed_source_roots: list[str], task_root: str | None = None) -> dict:
     """Return a JSON-serializable plan without modifying filesystem data.
 
     Keep the complete returned dict for execute_plan/move_plan, including normalized
@@ -293,6 +300,10 @@ def build_plan(files: list[str], metadata: dict, kind: Literal["tv", "movie"],
     Optional Episodes uses Jellyfin ParentIndexNumber/IndexNumber and each
     episode's own ProviderIds. Missing episode records produce minimal NFOs
     and a warning, never a guessed plot or a series ID in an episode ID field.
+    task_root is the downloader task's own top-level folder (e.g. a torrent's
+    root directory). It never authorizes sources; move_plan only prunes empty
+    directories strictly inside it, never task_root itself or anything above.
+    Without task_root no source directory is ever removed.
     """
     if kind not in {"tv", "movie"}:
         raise ValueError("kind must be tv or movie")
@@ -318,18 +329,20 @@ def build_plan(files: list[str], metadata: dict, kind: Literal["tv", "movie"],
         raise ValueError("The output directory cannot be a source")
     if any(Path(output_dir).is_relative_to(root) for root in allowed_source_roots):
         raise ValueError("Output directory overlaps an allowed source root")
+    if task_root is not None:
+        _path(task_root)
+        with _directory(task_root):
+            pass
+        if (Path(output_root).is_relative_to(task_root) or Path(output_dir).is_relative_to(task_root)
+                or Path(task_root).is_relative_to(output_dir)):
+            raise ValueError("The task root cannot contain or be inside the output directory")
     skipped = []
     eligible = []
     supplied = sorted(set(files))
     for source in supplied:
-        relative = Path(source)
-        for root in allowed_source_roots:
-            if relative.is_relative_to(root):
-                relative = Path(source).name if source == root else relative.relative_to(root)
-                break
-        if re.search(r"(?i)(?:^|[./])(?:[^/]*\.)?(?:part|!qb|aria2)(?:[./]|$)", source) or any(source + ext in supplied for ext in (".aria2", ".part", ".!qB")):
+        if _incomplete(source, supplied):
             skipped.append({"source": source, "reason": "incomplete"})
-        elif re.search(r"(?i)(?:^|[/ ._-])(?:samples?|trailers?)(?:[/ ._-]|$)", str(relative)) or any(part.lower() in {"sample", "samples", "trailer", "trailers"} for part in Path(source).parts[:-1]):
+        elif _EXTRA_STEM.search(Path(source).stem) or any(part.lower() in _EXTRA_DIRS for part in Path(source).parts[:-1]):
             skipped.append({"source": source, "reason": "sample_or_trailer"})
         elif Path(source).suffix.lower() not in _VIDEO | _SUBTITLE:
             skipped.append({"source": source, "reason": "unsupported_extension"})
@@ -400,8 +413,18 @@ def build_plan(files: list[str], metadata: dict, kind: Literal["tv", "movie"],
         _path(item["path"])
     return {"version": 1, "kind": kind, "title": title, "year": year, "provider_ids": ids,
             "output_root": output_root, "allowed_source_roots": sorted(set(allowed_source_roots)),
+            "task_root": task_root,
             "metadata": metadata, "source_files": supplied, "source_state": snapshots,
             "output_dir": output_dir, "files": planned, "nfo": nfos, "skipped": sorted(skipped, key=lambda x: x["source"]), "warnings": warnings}
+
+
+def _incomplete(source, supplied):
+    """True only for a real downloader temp suffix or an aria2 control file."""
+    if any(Path(part).suffix.lower() in _INCOMPLETE for part in Path(source).parts[1:]):
+        return True
+    if any(source + ext in supplied for ext in (".aria2", ".part", ".!qB", ".!qb")):
+        return True
+    return os.path.lexists(source + ".aria2")
 
 
 def _snapshot(fd):
@@ -524,6 +547,23 @@ def _documents(plan, poster_bytes):
     return documents
 
 
+def _existing_poster_wins(plan, poster_bytes):
+    """An existing, different poster.jpg is kept (never overwritten) and the
+    new poster is dropped instead of failing the whole import."""
+    if poster_bytes is None:
+        return None, False
+    path = str(Path(plan["output_dir"]) / "poster.jpg")
+    try:
+        existing = _read_small(path, max(MAX_NFO_BYTES, len(poster_bytes)))
+    except FileNotFoundError:
+        return poster_bytes, False
+    except ValueError:
+        if not os.path.lexists(path):
+            raise
+        return None, True  # oversized/non-regular user poster: leave untouched
+    return (poster_bytes, False) if existing == poster_bytes else (None, True)
+
+
 def _preflight(plan, poster_bytes=None):
     """Check every destination before making even an output subdirectory."""
     for item in plan["files"]:
@@ -578,10 +618,14 @@ def move_plan(plan: dict, poster_bytes: bytes | None = None) -> dict:
     rather than risk removing a sole surviving copy. Existing publication
     counters retain execute_plan's attempted/verified-count meaning.
 
-    Only empty ancestors of moved files within authorized task directories
-    are pruned. Exact-file authorization never authorizes pruning its parent.
+    Only empty directories strictly inside the plan's task_root (the task's
+    own top-level folder) are pruned; task_root itself, shared save/category
+    directories and library roots never are. Without task_root, or for
+    exact-file authorization, nothing is pruned.
     directories_pruned and directory_cleanup_errors report this best-effort
     housekeeping separately; unrelated files/empty siblings are never scanned.
+    An existing different poster.jpg is preserved (poster_preserved_existing
+    plus a warning) rather than failing the import.
     A completed move cannot be replayed with the old (now stale) source plan.
     Permission preflight is advisory; unsupported safe rename fails closed.
     """
@@ -600,18 +644,23 @@ def _execute_plan(plan, poster_bytes, *, move):
         fcntl.flock(root_fd, fcntl.LOCK_EX)
         _root_unchanged(root, root_fd)
         try:
-            fresh = build_plan(plan["source_files"], plan["metadata"], plan["kind"], root, plan["allowed_source_roots"])
+            fresh = build_plan(plan["source_files"], plan["metadata"], plan["kind"], root, plan["allowed_source_roots"],
+                               task_root=plan.get("task_root"))
         except KeyError as exc:
             raise ValueError("Incomplete plan") from exc
         if fresh != plan:
             raise ValueError("Plan has been changed or is stale; build a new plan")
+        poster_bytes, poster_kept = _existing_poster_wins(plan, poster_bytes)
         _preflight(plan, poster_bytes)
         if move:
             move_state = _move_preflight(plan, poster_bytes)
         _root_unchanged(root, root_fd)
         result = {"output_dir": plan["output_dir"], "linked": 0, "copied": 0,
                   "existing": 0, "metadata_written": 0, "poster_written": 0,
-                  "verified": 0, "skipped": len(plan["skipped"]), "warnings": plan["warnings"]}
+                  "verified": 0, "skipped": len(plan["skipped"]), "warnings": plan["warnings"],
+                  "poster_preserved_existing": poster_kept}
+        if poster_kept:
+            result["warnings"].append("Existing poster.jpg differs from the fetched poster; kept the existing poster unchanged")
         if move:
             result.update(moved=0, source_removed=0,
                           remaining_sources=[item["source"] for item in plan["files"]],
@@ -672,11 +721,12 @@ def _move_preflight(plan, poster_bytes):
                 raise PermissionError(f"Sticky source parent forbids removal: {source}")
             move_state["parents"][source] = _snapshot(parent)[:2]
             move_state["digests"][source] = _digest(fd, plan["source_state"][source])
-        if source not in plan["allowed_source_roots"]:
-            roots = [Path(root) for root in plan["allowed_source_roots"] if Path(source).is_relative_to(root)]
-            boundary = max(roots, key=lambda path: len(path.parts))
+        if source not in plan["allowed_source_roots"] and plan.get("task_root") is not None:
+            # Prune only strictly inside the task's own folder: never the task
+            # root, a shared save/category directory or a library root.
+            task_root = Path(plan["task_root"])
             directory = Path(source).parent
-            while directory.is_relative_to(boundary):
+            while directory != task_root and directory.is_relative_to(task_root):
                 if directory == Path(plan["output_root"]) or Path(plan["output_root"]).is_relative_to(directory):
                     break
                 with _directory(str(directory)) as fd:

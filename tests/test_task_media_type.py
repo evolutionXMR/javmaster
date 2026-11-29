@@ -141,7 +141,7 @@ class TaskMediaIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_server_refuses_non_jav_before_touching_files(self):
         for name in ('Show.S01E02', 'ABC-123'):
-            with self.subTest(name=name), patch.object(core, 'get_settings', AsyncMock(return_value={})), patch.object(core, '_task_detail_for_scrape', AsyncMock(return_value=('qbittorrent', {'name': name, 'content_path': '/downloads/test'}))), patch.object(core, '_resolve_existing_download_source') as resolve, patch.object(core, '_large_video_files_in_folder') as scan, patch.object(core, 'scrape_single_movie', AsyncMock()) as scrape, patch.object(core, '_cleanup_small_files_and_empty_dirs') as cleanup, patch.object(core, 'delete_task', AsyncMock()) as delete:
+            with self.subTest(name=name), patch.object(core, 'get_settings', AsyncMock(return_value={})), patch.object(core, '_task_detail_for_scrape', AsyncMock(return_value=('qbittorrent', {'name': name, 'content_path': '/downloads/test'}))), patch.object(core, '_resolve_existing_download_source') as resolve, patch.object(core, '_large_video_files_in_folder') as scan, patch.object(core, 'scrape_single_movie', AsyncMock()) as scrape, patch.object(core, '_cleanup_task_members') as cleanup, patch.object(core, 'delete_task', AsyncMock()) as delete:
                 with self.assertRaisesRegex(ValueError, 'JAV'):
                     await core.scrape_completed_task('test')
                 resolve.assert_not_called()
@@ -151,13 +151,13 @@ class TaskMediaIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 delete.assert_not_called()
 
     async def test_jav_guard_keeps_existing_success_workflow(self):
-        with patch.object(core, 'get_settings', AsyncMock(return_value={})), patch.object(core, '_task_detail_for_scrape', AsyncMock(return_value=('qbittorrent', {'name': 'SONE-573', 'content_path': '/downloads/SONE-573'}))), patch.object(core, '_resolve_existing_download_source', return_value='/downloads/SONE-573'), patch.object(core, '_task_folder_for_source', return_value='/downloads/SONE-573'), patch.object(core, '_large_video_files_in_folder', return_value=[{'path': '/downloads/SONE-573/SONE-573.mp4'}]), patch.object(core, 'scrape_single_movie', AsyncMock(return_value={'code': 'SONE-573'})) as scrape, patch.object(core, '_scrape_output_contains_code', return_value=True), patch.object(core, '_cleanup_small_files_and_empty_dirs', return_value={}) as cleanup, patch.object(core, 'delete_task', AsyncMock()) as delete:
+        layout = {'root': '/downloads/SONE-573', 'members': ['/downloads/SONE-573/SONE-573.mp4']}
+        with patch.object(core, 'get_settings', AsyncMock(return_value={})), patch.object(core, '_task_detail_for_scrape', AsyncMock(return_value=('qbittorrent', {'name': 'SONE-573', 'content_path': '/downloads/SONE-573'}))), patch.object(core, '_task_layout_for_scrape', AsyncMock(return_value=layout)), patch.object(core, 'select_main_videos', return_value={'mode': 'single', 'videos': [{'path': '/downloads/SONE-573/SONE-573.mp4', 'size': 100}], 'base': '', 'total_bytes': 100, 'selected_bytes': 100}), patch.object(core, 'scrape_single_movie', AsyncMock(return_value={'code': 'SONE-573'})) as scrape, patch.object(core, '_verify_scrape_result', return_value=None), patch.object(core, '_cleanup_task_members', return_value={}) as cleanup, patch.object(core, 'delete_task', AsyncMock()) as delete:
             result = await core.scrape_completed_task('test')
             self.assertEqual(result['scraper']['code'], 'SONE-573')
             scrape.assert_awaited_once()
-            cleanup.assert_called_once()
+            cleanup.assert_called_once_with(layout, 1)
             delete.assert_not_called()
-
 
 if __name__ == '__main__':
     unittest.main()
