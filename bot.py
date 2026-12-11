@@ -1,6 +1,5 @@
 import discord
 from discord import app_commands
-from discord.ext import tasks
 import aiohttp
 import asyncio
 import os
@@ -75,22 +74,19 @@ class DownloadBot(discord.Client):
         self.tree = GuardedTree(self)
 
     async def setup_hook(self):
+        # Only slash commands live here. Scheduled jobs run in schedulers.py,
+        # started from main.py whether or not Discord is enabled/connected;
+        # the bot is only used to broadcast their reports.
         await self.tree.sync()
         print("✅ Slash commands synced!")
-        if not code_search_scheduler.is_running():
-            code_search_scheduler.start()
-        if not download_completion_scheduler.is_running():
-            download_completion_scheduler.start()
 
 bot = DownloadBot()
 
 # --- 异步数据读写辅助 ---
 # Shared with the Web UI: atomic writes + one process-wide lock (app_core).
+# bot.py has no JSON writer of its own: writes go through app_core helpers.
 async def load_json(filepath, default=None):
     return await app_core.load_json(filepath, default)
-
-async def save_json(filepath, data):
-    await app_core.save_json(filepath, data)
 
 def parse_size_to_bytes(size_str):
     match = re.search(r"([\d\.]+)\s*([KMGT])", size_str, re.I)
@@ -504,27 +500,108 @@ def merge_works(existing, new_items):
     return works
 
 
+class ActressWorksResult(tuple):
+    """``(canonical, works, matched_query, warning)``; unpacks like the old
+    4-tuple. Extra attributes: ``javlibrary_star`` (the JavLibrary star name
+    when one was resolved, the authoritative actress name) and
+    ``source_errors`` ({source: [reason, ...]} for sources that returned no
+    works)."""
+
+    def __new__(cls, canonical, works, matched_query, warning, javlibrary_star=None, source_errors=None):
+        obj = super().__new__(cls, (canonical, works, matched_query, warning))
+        obj.javlibrary_star = javlibrary_star
+        obj.source_errors = dict(source_errors or {})
+        return obj
+
+
+def _scraper_session():
+    """Session for the scraper's fetch path: curl_cffi browser impersonation
+    when installed (JavDB/JavBus fingerprint plain aiohttp), else aiohttp."""
+    import jav_scraper
+    if jav_scraper._HAS_CURL_CFFI:
+        return jav_scraper._CurlAsyncSession()
+    return aiohttp.ClientSession()
+
+
+async def scraper_fetch_text(session, url: str, headers=None):
+    """GET through jav_scraper._fetch_text (impersonation, JavBus age cookie,
+    cached Cloudflare clearance / FlareSolverr). Returns (text, status)."""
+    import jav_scraper
+    return await jav_scraper._fetch_text(session, url, headers or dict(jav_scraper.HEADERS))
+
+
+def list_page_problem(text, status) -> str:
+    """Reason a search page yielded no works: HTTP error, block/verify page
+    or simply no results."""
+    import jav_scraper
+    text = text or ''
+    if status != 200:
+        if jav_scraper._is_cf_challenge(status, text):
+            return f"HTTP {status}（Cloudflare 验证）"
+        return f"HTTP {status}"
+    if not text.strip():
+        return "空页面"
+    if 'driver-verify' in text.lower() or jav_scraper._is_blocked_page(text):
+        return "被拦截（年龄认证/Cloudflare 验证页面）"
+    return "无结果"
+
+
+def _actor_matches_query(actor: str, names) -> bool:
+    """True when a site's actor name is one of the queried names/variants
+    (substring either way, or equal after jav_scraper._name_key)."""
+    import jav_scraper
+    if not actor:
+        return False
+    names = [n for n in names if n]
+    if any(n in actor or actor in n for n in names):
+        return True
+    key = jav_scraper._name_key(actor)
+    return bool(key) and key in {jav_scraper._name_key(n) for n in names}
+
+
+def format_source_errors(source_errors) -> str:
+    parts = []
+    for source, reasons in (source_errors or {}).items():
+        if reasons:
+            parts.append(f"{source}: {' / '.join(reasons[:3])}")
+    return '；'.join(parts)
+
+
 async def fetch_actress_works(query: str, limit: int = 5, known_codes=None):
     """Return (canonical_name, works, matched_query, warning).
 
-    ``known_codes`` (e.g. codes cached in the watchlist) help resolve the
-    actress on JavLibrary, which has no name search.
+    The result is an ActressWorksResult (see there for the extra
+    ``javlibrary_star`` / ``source_errors`` attributes). ``known_codes``
+    (e.g. codes cached in the watchlist) help resolve the actress on
+    JavLibrary, which has no name search. A resolved JavLibrary star name is
+    the canonical name (JavLibrary is the authoritative name database).
     """
     query = normalize_actress_query(query)
     if not query:
-        return None, [], None, '名字不能为空。'
+        return ActressWorksResult(None, [], None, '名字不能为空。')
 
     import jav_scraper
     matches = []
     javlibrary_cache = {}
+    source_errors = {}
+
+    def _fail(source, reason):
+        reasons = source_errors.setdefault(source, [])
+        reason = str(reason or '').strip()[:160] or '未知错误'
+        if reason not in reasons:
+            reasons.append(reason)
+
     headers_fanza = {**javbus_headers(), 'Cookie': 'age_check_done=1; ckcy=1', 'Referer': FANZA_BASE_URL.rstrip('/') + '/'}
-    async with aiohttp.ClientSession() as session:
-        for variant in actress_query_variants(query):
+    scrape_headers = dict(jav_scraper.HEADERS)  # includes the JavBus age-gate cookie
+    async with aiohttp.ClientSession() as session, _scraper_session() as scrape_session:
+        all_variants = actress_query_variants(query)
+        for variant in all_variants:
             per_source = {}
             canonical = variant
-            canonical_set = False
+            jl_star = None
             order = source_order_for_actress()
             for source in order:
+                works, reason = [], ''
                 try:
                     if source == 'javlibrary':
                         continue  # needs codes from the other sources; handled below
@@ -532,40 +609,51 @@ async def fetch_actress_works(query: str, limit: int = 5, known_codes=None):
                         canonical_from_source, works = await fetch_avwikidb_works(session, variant)
                         if works and canonical_from_source:
                             canonical = canonical_from_source
-                            canonical_set = True
                     elif source == 'r18dev':
                         works = await fetch_r18dev_works(session, variant)
                     elif source in {'fanza', 'dmm'}:
                         url = f"{FANZA_BASE_URL.rstrip('/')}/search/=/searchstr={quote(variant, safe='')}/"
                         text, status = await fetch_text(session, url, headers=headers_fanza)
                         works = parse_fanza_list(text or '') if text else []
+                        if not works:
+                            reason = list_page_problem(text, status)
                     elif source == 'javdb':
                         url = f"{JAVDB_BASE_URL.rstrip('/')}/search?q={quote(variant, safe='')}&f=all"
-                        text, status = await fetch_text(session, url)
-                        works = parse_javdb_list(text or '') if text else []
+                        text, status = await scraper_fetch_text(scrape_session, url, scrape_headers)
+                        works = parse_javdb_list(text or '') if status == 200 and text else []
+                        if not works:
+                            reason = list_page_problem(text, status)
                     elif source == 'javbus':
                         url = f"{JAVBUS_BASE_URL.rstrip('/')}/search/{quote(variant, safe='')}&type=1"
-                        text, status = await fetch_text(session, url)
-                        works = parse_javbus_list(text or '') if text else []
-                        if works:
-                            # 详情页更可信：从第一条作品中提取站点显示的演员名，作为 canonical name。
-                            detail_text, _ = await fetch_text(session, works[0]['url'])
-                            if detail_text:
+                        text, status = await scraper_fetch_text(scrape_session, url, scrape_headers)
+                        works = parse_javbus_list(text or '') if status == 200 and text else []
+                        if not works:
+                            reason = list_page_problem(text, status)
+                        else:
+                            # 详情页更可信：从第一条作品中提取与查询匹配的演员名作为 canonical；
+                            # 没有匹配时保留查询名，绝不退回到可能是共演者的最后一位演员。
+                            try:
+                                detail_text, detail_status = await scraper_fetch_text(scrape_session, works[0]['url'], scrape_headers)
+                            except Exception:
+                                detail_text, detail_status = None, None
+                            if detail_text and detail_status == 200:
                                 actor_candidates = re.findall(r'<a[^>]+href="[^"]*/star/[^"]+"[^>]*>(.*?)</a>', detail_text, re.S)
                                 clean_actors = [strip_tags(a) for a in actor_candidates if strip_tags(a)]
                                 for actor in clean_actors:
-                                    if variant in actor or actor in variant or query in actor:
+                                    if _actor_matches_query(actor, [variant, query, *all_variants]):
                                         canonical = actor
                                         break
-                                else:
-                                    if clean_actors:
-                                        canonical = clean_actors[-1]
                     else:
                         works = []
-                except Exception:
+                    if not works and not reason:
+                        reason = '无结果'
+                except Exception as exc:
                     works = []
+                    reason = f"{exc.__class__.__name__}: {exc}" if str(exc) else exc.__class__.__name__
                 if works:
                     per_source[source] = works
+                else:
+                    _fail(source, reason)
             if 'javlibrary' in order:
                 seen_codes = []
                 for works in per_source.values():
@@ -579,12 +667,20 @@ async def fetch_actress_works(query: str, limit: int = 5, known_codes=None):
                 if cache_key not in javlibrary_cache:
                     javlibrary_cache[cache_key] = await jav_scraper.fetch_javlibrary_actress_works(names, codes)
                 star_name, jl_works = javlibrary_cache[cache_key]
+                if star_name:
+                    # JavLibrary is the authoritative actress-name database.
+                    canonical = star_name
+                    jl_star = star_name
                 if jl_works:
                     for w in jl_works:
                         w['is_compilation'] = bool(COMPILATION_PATTERNS.search(w.get('title') or ''))
                     per_source['javlibrary'] = jl_works
-                    if star_name and not canonical_set:
-                        canonical = star_name
+                elif not codes:
+                    _fail('javlibrary', '没有可用于定位女优的番号')
+                elif not getattr(jav_scraper, '_HAS_CURL_CFFI', False):
+                    _fail('javlibrary', '未安装 curl_cffi')
+                else:
+                    _fail('javlibrary', '未解析到女优或无作品（可能被 Cloudflare 拦截）')
             combined = []
             # Merge in configured priority: earlier sources win per-field.
             for source in order:
@@ -592,15 +688,19 @@ async def fetch_actress_works(query: str, limit: int = 5, known_codes=None):
                     combined = merge_works(combined, per_source[source])
             if combined:
                 first_date = combined[0].get('date') or '0000-00-00'
-                matches.append((first_date, canonical, combined[:limit], variant))
+                matches.append((first_date, canonical, combined[:limit], variant, jl_star))
 
     if matches:
         # 多个别名都能命中时，选择最新发售日，避免“河北彩花”旧名漏掉“河北彩伽”新作。
         matches.sort(key=lambda x: x[0], reverse=True)
-        _, canonical, works, variant = matches[0]
-        return canonical, works, variant, None
+        _, canonical, works, variant, jl_star = matches[0]
+        return ActressWorksResult(canonical, works, variant, None, javlibrary_star=jl_star, source_errors=source_errors)
 
-    return None, [], None, f"找不到女优 `{query}`。请尽量使用日文名，例如 `星宮一花`；如果是简体名我会自动尝试常见转换。"
+    detail = format_source_errors(source_errors)
+    warning = f"找不到女优 `{query}`。请尽量使用日文名，例如 `星宮一花`；如果是简体名我会自动尝试常见转换。"
+    if detail:
+        warning += f"\n各数据源：{detail}"
+    return ActressWorksResult(None, [], None, warning, source_errors=source_errors)
 
 async def load_actress_watchlist():
     data = await load_json(ACTRESS_WATCHLIST_FILE)
@@ -618,8 +718,34 @@ async def load_actress_watchlist():
     return []
 
 
-async def save_actress_watchlist(items):
-    await save_json(ACTRESS_WATCHLIST_FILE, items)
+def actress_watch_mutation(canonical, alias, matched_query, works, last_works=None):
+    """Build the sync fn for app_core.mutate_actress_watchlist, shared by
+    /watch and the web route: duplicate check + alias append, or append a new
+    item. It runs on freshly loaded data under the JSON lock, so a concurrent
+    background refresh is not clobbered. Returns (added, item_copy, latest)."""
+    newest = (app_core.latest_original_work(works) or {}).get("code") if works else None
+
+    def _apply(items):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            aliases = set(item.get("aliases") or []) | {item.get("name")}
+            if canonical in aliases or alias in aliases:
+                latest = newest if works else item.get("latest_seen")
+                item["latest_seen"] = item.get("latest_seen") or latest
+                current = item.setdefault("aliases", [])
+                if not isinstance(current, list):
+                    current = item["aliases"] = [item.get("name")] if item.get("name") else []
+                if alias and alias not in current:
+                    current.append(alias)
+                return False, dict(item), latest
+        item = {"name": canonical, "aliases": sorted({x for x in (canonical, alias, matched_query) if x}), "latest_seen": newest}
+        if last_works is not None:
+            item["last_works"] = last_works
+        items.append(item)
+        return True, dict(item), newest
+
+    return _apply
 
 
 async def add_code_to_watchlist(code: str):
@@ -656,24 +782,57 @@ def chunk_messages(header, sections, limit=1900):
 class TaskDeleteView(GuardedView):
     def __init__(self, tasks):
         super().__init__(timeout=120)
-        for t in tasks[:25]:
-            name = t.get('name', 'Unknown')
+        seen = set()
+        for t in tasks:
+            if len(self.children) >= 25:
+                break
+            task_id = str(t.get('id') or '').strip()
+            custom_id = f"del_{task_id}"[:100]
+            # Rows without an id (or duplicates) would produce clashing
+            # custom_ids such as "del_None" and make discord reject the view.
+            if not task_id or custom_id in seen:
+                continue
+            seen.add(custom_id)
+            name = str(t.get('name') or 'Unknown')
             short_name = name[:15] + "..." if len(name) > 15 else name
-            btn = discord.ui.Button(label=f"🗑️ 删 {short_name}", style=discord.ButtonStyle.danger, custom_id=f"del_{t.get('id')}"[:100])
-            btn.callback = self.make_callback(t.get('id'), name)
+            btn = discord.ui.Button(label=f"🗑️ 删 {short_name}", style=discord.ButtonStyle.danger, custom_id=custom_id)
+            btn.callback = self.make_callback(task_id, name)
             self.add_item(btn)
+
+    def _button(self, task_id):
+        for child in self.children:
+            if getattr(child, 'custom_id', None) == f"del_{task_id}"[:100]:
+                return child
+        return None
 
     def make_callback(self, task_id, full_name):
         async def callback(interaction: discord.Interaction):
-            for child in self.children:
-                if getattr(child, 'custom_id', None) == f"del_{task_id}"[:100]:
-                    child.disabled = True
-                    child.style = discord.ButtonStyle.secondary
-                    child.label = "已删除"
+            btn = self._button(task_id)
+            if btn is not None:
+                btn.disabled = True
+                btn.label = "删除中..."
             await interaction.response.edit_message(view=self)
-            res = await app_core.delete_task(task_id, True)
-            if isinstance(res, dict) and res.get('error'):
-                return await interaction.followup.send(f"❌ 删除失败: **{full_name}** ({res.get('error')})", ephemeral=True)
+            try:
+                res = await app_core.delete_task(task_id, True)
+                error = res.get('error') if isinstance(res, dict) else None
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
+            if error:
+                if btn is not None:
+                    btn.disabled = False
+                    btn.label = f"🗑️ 删 {full_name[:15] + '...' if len(full_name) > 15 else full_name}"
+                try:
+                    await interaction.edit_original_response(view=self)
+                except Exception:
+                    pass
+                return await interaction.followup.send(f"❌ 删除失败: **{full_name}** ({error})", ephemeral=True)
+            if btn is not None:
+                btn.style = discord.ButtonStyle.secondary
+                btn.label = "已删除"
+            try:
+                await interaction.edit_original_response(view=self)
+            except Exception:
+                pass
             await interaction.followup.send(f"✅ 已强制删除任务并清理本地文件: **{full_name}**", ephemeral=True)
         return callback
 
@@ -750,7 +909,21 @@ class CleanConfirmView(GuardedView):
 
 # ================= 核心业务逻辑 =================
 
+# One Nyaa check at a time (scheduler, /check and the web /api/check share it).
+_nyaa_check_lock = asyncio.Lock()
+NYAA_CHECK_BUSY_MESSAGE = '⏳ 已有一次检查正在运行，已跳过'
+
+
 async def perform_nyaa_check():
+    """Returns (pushed, logs). Skips immediately if a check is already running."""
+    if _nyaa_check_lock.locked():
+        print(NYAA_CHECK_BUSY_MESSAGE)
+        return 0, [NYAA_CHECK_BUSY_MESSAGE]
+    async with _nyaa_check_lock:
+        return await _perform_nyaa_check_unlocked()
+
+
+async def _perform_nyaa_check_unlocked():
     watchlist = await app_core.get_code_watchlist()
     if not watchlist: return 0, ["列表为空。"]
     new_bot_tasks = {}
@@ -791,7 +964,14 @@ async def perform_nyaa_check():
                         best_match = candidates[0]
                         # Use app_core so scheduled / manual Discord checks share the same
                         # Gopeed URL, token, and download path from the Web settings page.
-                        res = await app_core.push_resource_to_gopeed(best_match['link'], code, infohash=best_match.get('infohash'))
+                        infohash = best_match.get('infohash') or None
+                        if infohash and not app_core._PUSH_INFOHASH_RE.fullmatch(str(infohash)):
+                            infohash = None  # a malformed RSS hash must not block the push
+                        try:
+                            res = await app_core.push_resource_to_gopeed(best_match['link'], code, infohash=infohash)
+                        except app_core.InvalidPushLink as exc:
+                            logs.append(f"❌ `{code}`: 推送失败 ({exc})")
+                            continue
                         pushed_resp = res.get('pushed') if isinstance(res, dict) else res
                         # Gopeed answers {"code": 0}, qBittorrent {"ok": True}, Aria2 a gid string.
                         pushed_ok = (isinstance(pushed_resp, dict) and (pushed_resp.get('code') == 0 or pushed_resp.get('ok') is True)) or (isinstance(pushed_resp, str) and bool(pushed_resp))
@@ -840,40 +1020,21 @@ async def perform_nyaa_check():
 
 # ================= 定时与指令 =================
 
-async def send_code_check_report(pushed, logs, title=None):
-    channel = bot.get_channel(REPORT_CHANNEL_ID)
-    if not channel:
-        return
+def format_code_check_report(pushed, logs, title=None):
     if title:
         report = f"**{title}**\n" + "\n".join(logs)
     elif pushed > 0:
         report = f"**🕒 自动番号检查报告**\n" + "\n".join(logs)
     else:
         report = f"**💤 自动番号检查完毕，无新货。**\n" + "\n".join(logs)
-    await channel.send(report[:1990])
+    return report[:1990]
 
 
-@tasks.loop(minutes=1)
-async def code_search_scheduler():
-    """Settings-driven replacement for the old hardcoded 02:00 bot check."""
-    # An uncaught exception would stop discord.ext.tasks loops for good.
-    try:
-        settings = await app_core.get_settings()
-        state = await app_core.get_resource_state()
-        if not app_core.scheduler_due(settings, state, "code_search"):
-            return
-        # Mark first so a crash mid-check does not re-run it every minute.
-        await app_core.scheduler_mark_run("code_search")
-        pushed, logs = await perform_nyaa_check()
-        await send_code_check_report(pushed, logs)
-    except Exception as exc:
-        print(f"⚠️ code_search_scheduler error: {exc!r}")
-
-
-@code_search_scheduler.before_loop
-async def before_code_search_scheduler():
-    await bot.wait_until_ready()
-
+async def send_code_check_report(pushed, logs, title=None):
+    channel = bot.get_channel(REPORT_CHANNEL_ID)
+    if not channel:
+        return
+    await channel.send(format_code_check_report(pushed, logs, title))
 
 
 def format_download_completion_message(client, rows):
@@ -891,26 +1052,9 @@ def format_download_completion_message(client, rows):
     return "\n".join(lines)[:1990]
 
 
-@tasks.loop(minutes=1)
-async def download_completion_scheduler():
-    try:
-        settings = await app_core.get_settings()
-        if not settings.get("download_completion_notify_enabled", True):
-            return
-        result = await app_core.check_download_completion_notifications()
-        rows = result.get("new") or []
-        if not rows:
-            return
-        channel = bot.get_channel(REPORT_CHANNEL_ID)
-        if channel:
-            await channel.send(format_download_completion_message(result.get("client"), rows))
-    except Exception as exc:
-        print(f"⚠️ download_completion_scheduler error: {exc!r}")
-
-
-@download_completion_scheduler.before_loop
-async def before_download_completion_scheduler():
-    await bot.wait_until_ready()
+# The scheduled code search and download-completion check moved to
+# schedulers.py (plain asyncio loops started by main.py), so they run even
+# when Discord is disabled, has no token or cannot log in.
 
 @bot.tree.command(name="add", description="批量添加代号")
 async def add_code(interaction: discord.Interaction, code: str):
@@ -955,30 +1099,21 @@ async def check_nyaa(interaction: discord.Interaction):
 @app_commands.describe(name="女优名字，例如：星宫一花 / 星宮一花 / 河北彩花")
 async def watch_actress(interaction: discord.Interaction, name: str):
     await interaction.response.defer()
+    name = (name or '').strip()
+    if not name or len(name) > 100:
+        return await interaction.followup.send("❌ 女优名字不能为空，且最多 100 个字符。")
+    # Slow scrape first; the watchlist is then changed under app_core's JSON
+    # lock on freshly loaded data (no stale snapshot overwrite).
     canonical, works, matched_query, warning = await fetch_actress_works(name, limit=1)
     if warning:
         return await interaction.followup.send(f"❌ {warning}")
 
-    watchlist = await load_actress_watchlist()
-    for item in watchlist:
-        aliases = set(item.get('aliases', [])) | {item.get('name')}
-        if canonical in aliases or normalize_actress_query(name) in aliases:
-            latest = (app_core.latest_original_work(works) or {}).get('code') if works else item.get('latest_seen')
-            item['latest_seen'] = item.get('latest_seen') or latest
-            if normalize_actress_query(name) not in item['aliases']:
-                item['aliases'].append(normalize_actress_query(name))
-            await save_actress_watchlist(watchlist)
-            return await interaction.followup.send(
-                f"⚠️ `{canonical}` 已在女优 watchlist。当前最新识别：`{latest}`"
-            )
-
-    latest_seen = (app_core.latest_original_work(works) or {}).get('code') if works else None
-    watchlist.append({
-        'name': canonical,
-        'aliases': sorted(set([canonical, normalize_actress_query(name), matched_query])),
-        'latest_seen': latest_seen,
-    })
-    await save_actress_watchlist(watchlist)
+    added, _item, latest = await app_core.mutate_actress_watchlist(
+        actress_watch_mutation(canonical, normalize_actress_query(name), matched_query, works))
+    if not added:
+        return await interaction.followup.send(
+            f"⚠️ `{canonical}` 已在女优 watchlist。当前最新识别：`{latest}`"
+        )
     preview = format_work_line(works[0]) if works else '暂无作品预览'
     await interaction.followup.send(
         f"✅ 已添加女优监控：**{canonical}**\n"

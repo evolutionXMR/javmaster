@@ -43,8 +43,8 @@ def test_scrape_movie_uses_actor_folder_code_nfo_poster_thumb_and_extrafanart(tm
     assert (dest_dir / "SONE-573.mp4").read_bytes() == b"video"
     assert (dest_dir / "SONE-573.nfo").exists()
     assert not (dest_dir / "movie.nfo").exists()
-    assert (dest_dir / "poster.jpg").read_bytes() == b"jpg"
-    assert (dest_dir / "thumb.jpg").read_bytes() == b"jpg"
+    assert (dest_dir / "SONE-573-poster.jpg").read_bytes() == b"jpg"
+    assert (dest_dir / "SONE-573-thumb.jpg").read_bytes() == b"jpg"
     assert (dest_dir / "extrafanart").is_dir()
     assert not (out_dir / "SONE-573").exists()
 
@@ -87,7 +87,7 @@ def test_scrape_movie_ch_suffix_uses_base_code_for_lookup_and_adds_chinese_subti
     nfo_path = dest_dir / "PRWF-010-C.nfo"
     assert nfo_path.exists()
     root = ET.parse(nfo_path).getroot()
-    assert root.findtext("num") == "PRWF-010-C"
+    assert root.findtext("num") == "PRWF-010"
     assert "中文字幕" in [e.text for e in root.findall("genre")]
     assert "中文字幕" in [e.text for e in root.findall("tag")]
 

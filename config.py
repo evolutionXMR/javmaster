@@ -37,6 +37,10 @@ ACTRESS_WATCHLIST_FILE = env("ACTRESS_WATCHLIST_FILE", f"{DATA_DIR}/actress_watc
 JAVMASTER_SETTINGS_FILE = env("JAVMASTER_SETTINGS_FILE", f"{DATA_DIR}/javmaster_settings.json")
 JAVMASTER_RESOURCE_STATE_FILE = env("JAVMASTER_RESOURCE_STATE_FILE", f"{DATA_DIR}/resource_state.json")
 CLEANUP_PATH = env("CLEANUP_PATH", "/downloads")
+# Runtime .env written by the Web UI (Discord bot token). It lives in the
+# writable data volume: the image's working dir (/bot) is read-only for the
+# container user. JAVMASTER_DOTENV_FILE overrides it.
+DOTENV_FILE = env("JAVMASTER_DOTENV_FILE", os.path.join(DATA_DIR, ".env"))
 
 # Metadata sources.
 # METADATA_SOURCE_ORDER: actress new-work lookup order (bot.py supports

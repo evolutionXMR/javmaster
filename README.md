@@ -14,6 +14,8 @@ JavMaster 是一个自托管的 FastAPI + Discord.py JAV 管理面板，用来�
 
 ### 功能特性
 
+- `METADATA_SOURCE_ORDER` 第一项为 `javlibrary` 时显示「最想要」和「高评价」两个榜单，各自按原站顺序显示前 20 条。打开时同步，缓存 1 小时，也可手动刷新；不会自动关注或下载。榜单卡片显示番号列表、Jellyfin 入库及下载器状态；尚未关注、入库或下载的作品可以一键加入番号列表。
+
 - 带登录的 Web GUI：番号关注、女优 / 演员关注、下载任务、完成任务、系统设置。
 - 可选 Discord Bot：支持关注、搜索、下载、任务查看和清理等工作流。
 - 多下载器支持：Gopeed、qBittorrent、Aria2，可在设置页面切换和测试连接。
@@ -57,13 +59,18 @@ JavMaster 提供暗色系 Web 控制台与 Discord Bot 自动化通知，把“�
 
 这个项目为本人使用AI制作 token消耗巨大 请求路过的大哥大姐行行好。
 
-如果 JavMaster 对你有帮助，欢迎随缘赞助。二维码中的个人头像 / ID 信息已做遮挡处理。
+如果 JavMaster 对你有帮助，欢迎随缘赞助。收款码中的个人头像 / ID 信息已做遮挡处理；Telegram 联系方式展示的是作者账号 @FOW_T。
 
 <p>
   <img src="assets/sponsor/sponsor-wechat.png" alt="微信赞助二维码" width="220">
   <img src="assets/sponsor/sponsor-alipay.png" alt="支付宝赞助二维码" width="220">
   <img src="assets/sponsor/sponsor-paypal.png" alt="PayPal tip jar QR code" width="220">
 </p>
+
+- Telegram 联系作者：[t.me/FOW_T](https://t.me/FOW_T)
+- 支付宝（手机直接打开）：[qr.alipay.com/tsx12924ku3uecvqg7nxp35](https://qr.alipay.com/tsx12924ku3uecvqg7nxp35)
+- PayPal：[PayPal Tip Jar](https://www.paypal.com/qrcodes/managed/f1384a5e-3552-4acd-9922-9b5a6a9d07f7)
+- 微信：请用另一台设备扫描上方二维码，或在微信中长按识别。
 
 ### 最新刮削整理规则
 
@@ -87,8 +94,8 @@ JAV_Sorted/
     <基础番号>/
       <文件名番号>.<视频扩展名>
       <文件名番号>.nfo
-      poster.jpg
-      thumb.jpg
+      <文件名番号>-poster.jpg
+      <文件名番号>-thumb.jpg
       extrafanart/
 ```
 
@@ -109,10 +116,12 @@ JAV_Sorted/
     ABCD-123/
       ABCD-123.mp4
       ABCD-123.nfo
-      poster.jpg
-      thumb.jpg
+      ABCD-123-poster.jpg
+      ABCD-123-thumb.jpg
       extrafanart/
 ```
+
+LTX 是独立本地版本：以 `ADN-796` 查询元数据，在同一作品目录另存 `ADN-796-LTX.mp4`，并写入 `ADN-796-LTX.nfo` 和带版本前缀的海报、缩略图；各版本共用 `extrafanart/`。不会覆盖原版；同时带中文字幕标记时使用 `ADN-796-LTX-C`。
 
 中文字幕影片规则：文件名或目录名里的番号如果以 `ch` 结尾，例如 `PRWF-010ch.mp4`，表示这是 `PRWF-010` 的中文字幕版本。
 
@@ -131,19 +140,36 @@ JAV_Sorted/
     PRWF-010/
       PRWF-010-C.mp4
       PRWF-010-C.nfo
-      poster.jpg
-      thumb.jpg
+      PRWF-010-C-poster.jpg
+      PRWF-010-C-thumb.jpg
       extrafanart/
 ```
 
 NFO 关键字段示例：
 
 ```xml
-<num>PRWF-010-C</num>
-<id>PRWF-010-C</id>
+<num>PRWF-010</num>
+<id>PRWF-010</id>
 <genre>中文字幕</genre>
 <tag>中文字幕</tag>
 ```
+
+### 网页和 NFO 标题翻译（可选）
+
+**浏览网页：** 在「设置 → 网页标题翻译」选择简体中文、英语或日语并保存。两个榜单及女优作品页也有设置入口。仅当前视窗内、可识别为日文的作品原题会尝试翻译；目标为日语时保留原题，译文下方保留原题。适用于榜单、女优作品和新作提示，以及普通电影的元数据搜索结果与匹配的预览标题。不会发送下载任务名、文件名、路径、磁力资源或搜索框内容；浏览不会写 NFO 或修改文件。
+
+**新刮削的 NFO：** 在「设置 → JAV 刮削设置」单独选择 NFO 标题语言。NFO 保留原题，不改番号、文件名或已有影片。两个目标默认都关闭，和界面语言互不影响。两者共用下面的服务商和凭据；启用在线翻译会把相应原题发送给所选服务商。密钥、额度或网络异常时保留原题，不会改用其他服务。
+
+| 服务 | 如何使用 |
+|---|---|
+| Google V1（默认） | [LLPlayer 风格](https://github.com/umlx5h/LLPlayer/wiki/Translation-Engine)的非官方接口，无需注册或密钥，无 SLA；可能限流或失效。默认选择它不等于启用翻译。 |
+| MyMemory | 匿名使用，无需密钥；有[匿名每日限额](https://mymemory.translated.net/doc/usagelimits.php)。 |
+| DeepL | [注册 API Developer](https://www.deepl.com/en/signup?cta=checkout&is_api=true&productId=api-developer) 并输入 API 密钥。新方案免费额度为累计 **100 万字符，不重置**。旧 API Free 每月 50 万字符，不接受新注册。见[官方方案说明](https://support.deepl.com/hc/en-us/articles/360021200939-DeepL-API-plans)。 |
+| Google Cloud | [注册 Google Cloud](https://cloud.google.com/free)，按[设置指南](https://docs.cloud.google.com/translate/docs/setup)启用结算和 Cloud Translation API，输入此项目的 API 密钥。可能收费，与 Google V1 无关。 |
+| Azure | [注册 Azure](https://azure.microsoft.com/en-us/free/)、[创建 Translator 资源](https://learn.microsoft.com/en-us/azure/ai-services/translator/how-to/create-translator-resource)，输入该资源的密钥；区域资源还需填写匹配区域。费用取决于定价层级。 |
+| 本地服务 | 仅适用于已有的兼容服务，通过 `JAVMASTER_TRANSLATE_URL` 配置。不会安装模型或引擎；只有服务在本地运行时才是离线翻译。 |
+
+密钥输入框只用于新增或替换；留空保留已保存的密钥。重新打开设置只会显示“是否已保存”，不会显示密钥。
 
 ### 普通电影 / 电视剧刮削
 
@@ -200,6 +226,12 @@ http://localhost:18080
 | `SCRAPE_SOURCE_ORDER` | JAV 刮削数据源顺序 | `javdb,javbus,javlibrary` |
 | `FLARESOLVERR_URL` | FlareSolverr 地址，用于通过 JavLibrary 的 Cloudflare 验证 | Compose 中为 `http://flaresolverr:8191/v1` |
 | `SCRAPE_MAIN_VIDEO_RATIO` / `SCRAPE_MIN_VIDEO_MB` | 主视频（或完整分段 cd1/cd2、A/B/C）须占任务总大小的比例 / 最小体积 | `0.9` / `300` |
+
+**同一女优只用一个名字：** 不同数据源对同一个人的写法不同（`三上悠亞`/`三上悠亜`、`森沢かな（飯岡かなこ）`/`飯岡かなこ`、`さくら(黒田なな)` 等）。刮削时会依次查：`DATA_DIR/actor_aliases.json` 别名表 → 库里已有的同名女优文件夹（繁简/新旧字形、全半角、括号别名都算同名）→ 原名；占位名（如 `佚名`）会被丢弃。已有库可用 `python tools/merge_actor_folders.py` 合并（默认只预览；`--apply` 执行并写日志，`--undo <日志>` 可撤销；不会覆盖已有目录、不删除任何文件）。
+
+```json
+{"aliases": {"三上悠亞": "三上悠亜", "森沢かな（飯岡かなこ）": "森沢かな"}, "placeholders": ["佚名"]}
+```
 
 **JavLibrary 与 FlareSolverr：** JavLibrary 的元数据最准确，但站点使用 Cloudflare 托管验证，单纯的 TLS 伪装无法通过。`docker-compose.example.yml` 自带一个仅内部访问的 FlareSolverr 服务：遇到验证页时由它用无头浏览器通过一次，之后复用得到的 `cf_clearance` Cookie（保存在 `DATA_DIR/cf_clearance.json`），后续请求不再经过浏览器。不需要时删除该服务即可，JavLibrary 会自动跳到下一个数据源。
 
@@ -258,6 +290,8 @@ JavMaster is a self-hosted FastAPI + Discord.py control panel for managing JAV c
 
 ### Features
 
+- With `javlibrary` first in `METADATA_SOURCE_ORDER`, Most Wanted and Best Rated each show the first 20 entries in upstream order. Opening the tab syncs the chart (one-hour cache); manual refresh is available. Cards show watchlist, Jellyfin and downloader status. Eligible titles can be added to the code watchlist in one click. No automatic watchlisting or downloads.
+
 - Login-protected Web GUI for code watchlists, actress/actor watchlists, download tasks, completed tasks, and settings.
 - Optional Discord bot for watchlist, search, download, task-view, and cleanup workflows.
 - Multiple downloader backends: Gopeed, qBittorrent, and Aria2, selectable and testable from the settings page.
@@ -301,13 +335,18 @@ JavMaster combines a dark Web control panel with Discord bot automation, bringin
 
 This project was built by me with the help of AI, and the token consumption has been enormous. If you happen to pass by and feel generous, any support would be greatly appreciated.
 
-If JavMaster is useful to you, feel free to sponsor the project. Personal avatar / ID details in the QR images have been masked.
+If JavMaster is useful to you, feel free to sponsor the project. Personal avatar / ID details in the payment QR codes are masked; the Telegram contact intentionally shows the author's handle @FOW_T.
 
 <p>
   <img src="assets/sponsor/sponsor-wechat.png" alt="WeChat sponsor QR code" width="220">
   <img src="assets/sponsor/sponsor-alipay.png" alt="Alipay sponsor QR code" width="220">
   <img src="assets/sponsor/sponsor-paypal.png" alt="PayPal tip jar QR code" width="220">
 </p>
+
+- Telegram (contact the author): [t.me/FOW_T](https://t.me/FOW_T)
+- Alipay (opens the app on a phone): [qr.alipay.com/tsx12924ku3uecvqg7nxp35](https://qr.alipay.com/tsx12924ku3uecvqg7nxp35)
+- PayPal: [PayPal Tip Jar](https://www.paypal.com/qrcodes/managed/f1384a5e-3552-4acd-9922-9b5a6a9d07f7)
+- WeChat: scan the QR code above from another device, or long-press it inside WeChat.
 
 ### Current scraping layout
 
@@ -321,8 +360,8 @@ JAV_Sorted/
     <BASE_CODE>/
       <FILE_STEM>.<video_ext>
       <FILE_STEM>.nfo
-      poster.jpg
-      thumb.jpg
+      <FILE_STEM>-poster.jpg
+      <FILE_STEM>-thumb.jpg
       extrafanart/
 ```
 
@@ -343,10 +382,12 @@ JAV_Sorted/
     ABCD-123/
       ABCD-123.mp4
       ABCD-123.nfo
-      poster.jpg
-      thumb.jpg
+      ABCD-123-poster.jpg
+      ABCD-123-thumb.jpg
       extrafanart/
 ```
+
+LTX is a separate local edition: metadata is looked up by the base code, and each edition has its own matching NFO, poster and thumbnail in the same folder, with shared `extrafanart/`. The original is not replaced; an explicitly Chinese-subtitled LTX edition uses `-LTX-C`.
 
 Chinese-subtitle rule: if the local filename or folder code ends with `ch`, for example `PRWF-010ch.mp4`, JavMaster treats it as the Chinese-subtitled local copy of `PRWF-010`.
 
@@ -365,19 +406,36 @@ JAV_Sorted/
     PRWF-010/
       PRWF-010-C.mp4
       PRWF-010-C.nfo
-      poster.jpg
-      thumb.jpg
+      PRWF-010-C-poster.jpg
+      PRWF-010-C-thumb.jpg
       extrafanart/
 ```
 
 Key NFO fields:
 
 ```xml
-<num>PRWF-010-C</num>
-<id>PRWF-010-C</id>
+<num>PRWF-010</num>
+<id>PRWF-010</id>
 <genre>中文字幕</genre>
 <tag>中文字幕</tag>
 ```
+
+### Webpage and NFO title translation (optional)
+
+**While browsing:** Open **Settings → Webpage title translation**, choose Simplified Chinese, English or Japanese, and save. Both charts and the actress works page link to this setting. Only visible catalog titles identified as Japanese are eligible. Translations appear above the original; the Japanese target keeps the original. This covers chart entries, actress works and new-work notices, and movie metadata search results and matching preview headings. Download task names, filenames, paths, magnet/resource labels and search-box text are not sent. Browsing never writes NFOs or changes files.
+
+**For new NFOs:** Choose a separate NFO title language under **Settings → JAV scraping**. The NFO retains the original; codes, filenames and existing media do not change. Both targets default to off and are independent of the interface language. They share the provider and credentials below. Enabling an online target shares the corresponding source titles with that provider. Missing keys, exhausted quotas or service failures leave the original in place, without trying another provider.
+
+| Provider | Setup |
+|---|---|
+| Google V1 (default) | An unofficial [LLPlayer-style endpoint](https://github.com/umlx5h/LLPlayer/wiki/Translation-Engine). No registration, key or SLA; it may be throttled or stop working. The default provider selection does not enable translation. |
+| MyMemory | Anonymous; no key required. See the [anonymous daily limit](https://mymemory.translated.net/doc/usagelimits.php). |
+| DeepL | [Sign up for API Developer](https://www.deepl.com/en/signup?cta=checkout&is_api=true&productId=api-developer) and enter the API key. The new plan includes **1,000,000 free characters total, with no reset**. Legacy API Free includes 500,000 characters per month and is closed to new signups. See [DeepL’s plan guide](https://support.deepl.com/hc/en-us/articles/360021200939-DeepL-API-plans). |
+| Google Cloud | [Sign up for Google Cloud](https://cloud.google.com/free), [enable billing and Cloud Translation](https://docs.cloud.google.com/translate/docs/setup), and enter the project’s API key. Charges may apply. This is separate from Google V1. |
+| Azure | [Sign up for Azure](https://azure.microsoft.com/en-us/free/) and [create a Translator resource](https://learn.microsoft.com/en-us/azure/ai-services/translator/how-to/create-translator-resource). Enter its own key and, for regional resources, the matching region. Charges depend on the tier. |
+| Local service | Optional, existing installation only. Set `JAVMASTER_TRANSLATE_URL` for a compatible service. No engine or model is installed; translation is offline only when the service runs locally. |
+
+Key fields are write-only: enter a new key to add or replace it, or leave blank to keep the saved one. Reopening settings shows only whether a key has been saved.
 
 ### Ordinary movie / TV scraping
 
@@ -428,6 +486,12 @@ Deployment-specific settings are managed through environment variables and the W
 | `SCRAPE_SOURCE_ORDER` | JAV scrape source order | `javdb,javbus,javlibrary` |
 | `FLARESOLVERR_URL` | FlareSolverr endpoint used to pass JavLibrary's Cloudflare challenge | `http://flaresolverr:8191/v1` in Compose |
 | `SCRAPE_MAIN_VIDEO_RATIO` / `SCRAPE_MIN_VIDEO_MB` | Share of the task's bytes the main video (or a complete cd1/cd2, A/B/C part set) must hold / minimum size | `0.9` / `300` |
+
+**One actress, one name:** sources spell the same person differently (`三上悠亞`/`三上悠亜`, `森沢かな（飯岡かなこ）`/`飯岡かなこ`, `さくら(黒田なな)` …). Each scrape resolves names via the `DATA_DIR/actor_aliases.json` alias table, then an existing actress folder with the same name (traditional/simplified and old/new kanji forms, full/half width, parenthesised aliases), then the scraped name; placeholders such as `佚名` are dropped. Merge an existing library with `python tools/merge_actor_folders.py` (dry run by default; `--apply` executes and writes a log, `--undo <log>` reverts it; it never overwrites a destination and never deletes files).
+
+```json
+{"aliases": {"三上悠亞": "三上悠亜", "森沢かな（飯岡かなこ）": "森沢かな"}, "placeholders": ["佚名"]}
+```
 
 **JavLibrary and FlareSolverr:** JavLibrary has the most accurate metadata but sits behind a Cloudflare managed challenge that TLS impersonation alone cannot pass. `docker-compose.example.yml` ships an internal-only FlareSolverr service: a challenge is solved once in its headless browser, then the resulting `cf_clearance` cookie (stored in `DATA_DIR/cf_clearance.json`) is reused so later requests skip the browser. Remove the service if you do not need it; JavLibrary then falls through to the next source.
 

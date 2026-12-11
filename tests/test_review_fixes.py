@@ -90,7 +90,7 @@ class JavMasterTaskRegistryTests(TmpFilesMixin, unittest.IsolatedAsyncioTestCase
         with patch.object(core, "selected_download_client", AsyncMock(return_value="qbittorrent")), \
                 patch.object(core, "qbittorrent_connection_settings", AsyncMock(return_value={})), \
                 patch.object(core, "qbittorrent_api", AsyncMock(return_value={"ok": True, "text": "Fails."})):
-            res = await core.push_resource_to_downloader("https://x/1.torrent", None)
+            res = await core.push_resource_to_downloader("https://sukebei.nyaa.si/download/1.torrent", None)
         self.assertIn("error", res["pushed"])
         self.assertFalse(os.path.exists(self.files["tasks"]))
 

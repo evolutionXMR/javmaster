@@ -451,8 +451,17 @@ class NormalMediaTests(unittest.TestCase):
         first = self.plan([self.file("Show.S01E01.mkv")])
         media.execute_plan(first)
         metadata = dict(self.meta, Name="Changed title", ProviderIds={"Tmdb": "123", "Tvdb": "999"})
+        # Review 3 identity rule (shared with the service): when both sides
+        # carry TMDB it alone decides; other-ID conflicts only warn.
+        second = self.plan([self.file("Show.S02E01.mkv")], metadata=metadata)
+        self.assertEqual(second["output_dir"], first["output_dir"])
+        self.assertTrue(any("tvdb" in w for w in second["warnings"]))
+        # Without TMDB on one side, a partial ID conflict is still refused.
+        no_tmdb = dict(metadata, ProviderIds={"Tvdb": "456", "Imdb": "tt1"})
+        Path(first["nfo"][0]["path"]).write_text(
+            '<tvshow><title>X</title><uniqueid type="tvdb">456</uniqueid><uniqueid type="imdb">tt2</uniqueid></tvshow>')
         with self.assertRaises(ValueError):
-            self.plan([self.file("Show.S02E01.mkv")], metadata=metadata)
+            self.plan([self.file("Show.S03E01.mkv")], metadata=no_tmdb)
 
     def test_output_root_replaced_after_lock_open_is_rejected(self):
         plan = self.plan([self.file("Movie.mkv")], "movie")

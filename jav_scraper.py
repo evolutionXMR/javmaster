@@ -1,17 +1,26 @@
 import asyncio
+import contextlib
 import html
 import json
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import unicodedata
+from collections import OrderedDict
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows portable bundle
+    fcntl = None
+
 import aiohttp
+import title_providers
 
 try:
     # curl_cffi impersonates a real browser's TLS/JA3 fingerprint, which is
@@ -119,17 +128,239 @@ def _safe_name(name: str, fallback: str = "unknown", max_bytes: int = 120) -> st
     return _truncate_bytes(name, max_bytes).rstrip(" .") or fallback
 
 
-def _actor_folder_name(actors: list[str] | None) -> str:
+# ---------------------------------------------------------------------------
+# Actor name canonicalisation: one person must always map to one folder and one
+# NFO <actor> name, whichever source (and spelling) a scrape came from.
+# ---------------------------------------------------------------------------
+ACTOR_ALIASES_FILE = os.environ.get(
+    "ACTOR_ALIASES_FILE", os.path.join(os.environ.get("DATA_DIR", "/app/data"), "actor_aliases.json")
+)
+# Names some sources/old scrapers put in place of "no actor".
+PLACEHOLDER_ACTORS = {"佚名", "未知", "未知女优", "未知女優", "unknown", "n/a", "none", "-", "---"}
+SPECIAL_ACTOR_FOLDERS = {"未知女优", "多人作品"}
+# Traditional / simplified Chinese forms that sources use for Japanese names
+# -> Japanese shinjitai. Only unambiguous pairs (no 嶋/島, 龍/竜, 叶/葉 ...).
+_ACTOR_KANJI_FOLD = str.maketrans({
+    "亞": "亜", "澤": "沢", "濱": "浜", "櫻": "桜", "惠": "恵", "邊": "辺", "邉": "辺", "齋": "斎",
+    "廣": "広", "瀨": "瀬", "髙": "高", "﨑": "崎", "實": "実", "繪": "絵", "黑": "黒", "條": "条",
+    "兒": "児", "戀": "恋", "鄉": "郷", "亚": "亜", "冈": "岡", "泽": "沢", "滨": "浜", "樱": "桜",
+    "边": "辺", "岛": "島", "绪": "緒", "实": "実", "阳": "陽", "梦": "夢", "飞": "飛", "鸟": "鳥",
+    "铃": "鈴", "馆": "館", "广": "広", "纱": "紗", "红": "紅", "织": "織", "结": "結", "丽": "麗",
+    "华": "華", "桥": "橋", "濑": "瀬", "宫": "宮", "优": "優", "爱": "愛", "乐": "楽",
+    "乡": "郷", "纪": "紀", "树": "樹", "辉": "輝", "贵": "貴", "绘": "絵", "凉": "涼",
+    "园": "園", "东": "東", "门": "門", "长": "長", "间": "間",
+})
+_ACTOR_PAREN_RE = re.compile(r"[(（]([^()（）]*)[)）]")
+_ACTOR_DUP_SUFFIX_RE = re.compile(r"\s*[(（]\d+[)）]$")
+_actor_alias_cache: dict = {"key": None, "aliases": {}, "placeholders": set()}
+_actor_folder_cache: dict = {}
+
+
+def actor_key(name: str) -> str:
+    """Comparison key: NFKC, no spaces/dots, Chinese variants folded, lower case."""
+    text = unicodedata.normalize("NFKC", str(name or ""))
+    return re.sub(r"[\s・･.。]+", "", text).translate(_ACTOR_KANJI_FOLD).lower()
+
+
+def split_actor_aliases(name: str) -> tuple[str, list[str]]:
+    """'森沢かな（飯岡かなこ）' -> ('森沢かな', ['飯岡かなこ']); '佚名 (2)' -> ('佚名', [])."""
+    text = _ACTOR_DUP_SUFFIX_RE.sub("", unicodedata.normalize("NFKC", str(name or "")).strip())
+    aliases = []
+    for inner in _ACTOR_PAREN_RE.findall(text):
+        aliases += [a.strip() for a in re.split(r"[、,，/／]", inner) if a.strip() and not a.strip().isdigit()]
+    main = re.sub(r"\s+", " ", _ACTOR_PAREN_RE.sub("", text)).strip()
+    return main or text, aliases
+
+
+def _load_actor_aliases() -> tuple[dict, set]:
+    try:
+        st = os.stat(ACTOR_ALIASES_FILE)
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if _actor_alias_cache["key"] != key:
+        aliases, placeholders = {}, set()
+        if key is not None:
+            try:
+                with open(ACTOR_ALIASES_FILE, encoding="utf-8") as f:
+                    data = json.load(f)
+                for variant, canonical in (data.get("aliases") or {}).items():
+                    if str(variant).strip() and str(canonical).strip():
+                        aliases[actor_key(variant)] = str(canonical).strip()
+                placeholders = {actor_key(p) for p in data.get("placeholders") or []}
+            except (OSError, ValueError, AttributeError):
+                pass
+        _actor_alias_cache.update(key=key, aliases=aliases, placeholders=placeholders)
+    return _actor_alias_cache["aliases"], _actor_alias_cache["placeholders"]
+
+
+def _existing_actor_folders(output_root) -> dict:
+    """actor_key(full folder name) -> existing single-actress folder name.
+
+    Only the FULL folder name is indexed (so width / kanji variants of the same
+    spelling reuse one folder). Main names and parenthesised parts are NOT
+    indexed any more: that put a scraped role name '弥生' into an existing
+    '弥生(夏目なな)' folder.
+    """
+    if not output_root:
+        return {}
+    root = str(output_root)
+    try:
+        mtime = os.stat(root).st_mtime_ns
+    except OSError:
+        return {}
+    cached = _actor_folder_cache.get(root)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    index = {}
+    try:
+        names = [e.name for e in os.scandir(root) if e.is_dir() and not e.name.startswith(".")]
+    except OSError:
+        names = []
+    for name in sorted(names):
+        if not is_single_actor_folder(name):
+            continue
+        index.setdefault(actor_key(name), name)
+    _actor_folder_cache[root] = (mtime, index)
+    return index
+
+
+def is_single_actor_folder(name: str) -> bool:
+    """Top-level folder that names exactly one person (no comma / special / 'X (2)')."""
+    return bool(name) and "," not in name and name not in SPECIAL_ACTOR_FOLDERS \
+        and not _ACTOR_DUP_SUFFIX_RE.search(name) and not name.startswith(".")
+
+
+def actor_placeholder_keys() -> set:
+    return {actor_key(p) for p in PLACEHOLDER_ACTORS} | _load_actor_aliases()[1]
+
+
+def is_placeholder_actor(name: str, placeholders: set | None = None) -> bool:
+    keys = actor_placeholder_keys() if placeholders is None else placeholders
+    text = re.sub(r"\s+", " ", str(name or "")).strip()
+    return not text or actor_key(split_actor_aliases(text)[0]) in keys or actor_key(text) in keys
+
+
+def _star_lookup_keys(name: str) -> list[str]:
+    """Star-cache keys to try for a scraped name: the full name, then its
+    parenthesised parts. A bare main part of 'X(Y)' is never used: in
+    '役名(女优名)' it is a role name shared by unrelated actresses."""
+    keys = [_name_key(name)]
+    if _ACTOR_PAREN_RE.search(unicodedata.normalize("NFKC", str(name or ""))):
+        keys += [_name_key(a) for a in split_actor_aliases(name)[1]]
+    out = []
+    for k in keys:
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def star_name_for(name: str, star_cache: dict | None) -> str | None:
+    """JavLibrary star name cached for a scraped name (step c), else None."""
+    for key in _star_lookup_keys(name):
+        entry = (star_cache or {}).get(key)
+        if isinstance(entry, dict) and entry.get("id") and str(entry.get("name") or "").strip():
+            return str(entry["name"]).strip()
+    return None
+
+
+def _alias_for(name: str, aliases: dict) -> str | None:
+    if not aliases:
+        return None
+    main, alts = split_actor_aliases(name)
+    for candidate in (name, *alts, main):
+        hit = aliases.get(actor_key(candidate))
+        if hit:
+            return hit
+    return None
+
+
+def resolve_actor_name(name: str, *, aliases: dict | None = None, star_cache: dict | None = None,
+                       existing: dict | None = None) -> str:
+    """One person -> one name, shared by the scraper and the library tools.
+
+    (c) JavLibrary star cache (full name, then parenthesised parts; never a
+        bare role name) -> star name;
+    (d) alias table (manual override, applied to whatever name we have);
+    (e) existing single-actress folder with the same FULL name key;
+    (f) else the name as given.
+    ``aliases=None`` loads actor_aliases.json, ``star_cache=None`` loads the
+    JavLibrary star cache; pass ``{}`` to skip a layer. ``existing`` is the
+    ``_existing_actor_folders()`` index (None = no folder reuse).
+    Placeholders are not handled here (see ``canonical_actor_names``).
+    """
+    original = re.sub(r"\s+", " ", str(name or "")).strip()
+    if aliases is None:
+        aliases = _load_actor_aliases()[0]
+    if star_cache is None:
+        star_cache = _load_star_cache()
+    current = star_name_for(original, star_cache) or original
+    current = _alias_for(current, aliases) or current
+    if existing:
+        current = existing.get(actor_key(current), current)
+    return current
+
+
+def canonical_actor_names(actors, output_root=None, from_javlibrary: bool = False,
+                          star_cache: dict | None = None) -> list[str]:
+    """Map scraped actor names to one canonical (JavLibrary) spelling per person.
+
+    ``actors`` that came from JavLibrary (``from_javlibrary``) are already star
+    names: only the alias table and full-name folder reuse apply. Other names go
+    through ``resolve_actor_name`` (star cache -> alias table -> existing folder
+    with the same full name key -> scraped name). The parenthesised part is
+    never dropped on its own: JavBus uses '现名（旧名）' while amateur labels
+    use '役名(女优名)'. Placeholders such as 佚名 are dropped.
+    """
+    aliases, extra_placeholders = _load_actor_aliases()
+    placeholders = {actor_key(p) for p in PLACEHOLDER_ACTORS} | extra_placeholders
+    existing = _existing_actor_folders(output_root)
+    if from_javlibrary:
+        star_cache = {}
+    elif star_cache is None:
+        star_cache = _load_star_cache()
+    out = []
+    for raw in actors or []:
+        name = re.sub(r"\s+", " ", str(raw or "")).strip()
+        if is_placeholder_actor(name, placeholders):
+            continue
+        canonical = resolve_actor_name(name, aliases=aliases, star_cache=star_cache, existing=existing)
+        if canonical and actor_key(canonical) not in {actor_key(x) for x in out}:
+            out.append(canonical)
+    return out
+
+
+def _safe_actor_component(name: str, fallback: str = "", max_bytes: int = 120) -> str:
+    """Like _safe_name but without NFKC, so an existing folder spelled with
+    full-width characters (e.g. 'Rio（柚木ティナ）') is reused verbatim."""
+    name = _UNSAFE_NAME_RE.sub("", str(name or ""))
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return (_truncate_bytes(name, max_bytes).rstrip(" .") if name else "") or fallback
+
+
+ACTOR_FOLDER_MAX_BYTES = 120
+
+
+def actor_folder_name(actors: list[str] | None, max_bytes: int = ACTOR_FOLDER_MAX_BYTES) -> str:
+    """Folder for a work's (already canonical) actors, shared by scraper and tools:
+    none -> 未知女优, 1-3 -> comma-joined, >3 -> 多人作品. A joined name longer
+    than ``max_bytes`` becomes 多人作品 instead of being cut mid-name."""
     clean_actors = []
     for actor in actors or []:
-        name = _safe_name(actor, "")
+        name = _safe_actor_component(actor, max_bytes=max_bytes)
         if name and name not in clean_actors:
             clean_actors.append(name)
     if not clean_actors:
         return "未知女优"
     if len(clean_actors) > 3:
         return "多人作品"
-    return _safe_name(",".join(clean_actors), "未知女优")
+    if len(clean_actors) == 1:
+        return clean_actors[0]
+    joined = ",".join(clean_actors)
+    return joined if len(joined.encode("utf-8")) <= max_bytes else "多人作品"
+
+
+_actor_folder_name = actor_folder_name
 
 
 def _normalize_code(code: str) -> str:
@@ -192,7 +423,12 @@ def extract_movie_code_info(path_or_name: str) -> dict:
         return {"code": "", "local_code": "", "has_chinese_subtitle": False}
     code = _normalize_code(m.group(1))
     has_chinese_subtitle = bool(m.group(2))
-    local_code = f"{code}-C" if has_chinese_subtitle else code
+    # LTX is a local edition, not a different upstream metadata ID.
+    # Only consume a delimited suffix of this code, never the host/prefix.
+    edition = re.match(r"^[-. ]LTX(?P<ch>-CH|-C|CH)?(?![A-Z0-9])", text[m.end():])
+    if edition:
+        has_chinese_subtitle = has_chinese_subtitle or bool(edition["ch"])
+    local_code = code + ("-LTX" if edition else "") + ("-C" if has_chinese_subtitle else "")
     return {"code": code, "local_code": local_code, "has_chinese_subtitle": has_chinese_subtitle}
 
 
@@ -436,7 +672,7 @@ def parse_fanza_detail(page: str, code: str, url: str) -> dict:
              or _first_group(r"<img[^>]+id=[\"']package-image[\"'][^>]+src=[\"']([^\"']+)[\"']", page)
              or _first_group(r"<a[^>]+name=[\"']package-image[\"'][^>]+href=[\"']([^\"']+)[\"']", page))
     return _metadata(
-        code, "fanza", url,
+        code, "fanza", url, title_language="ja",
         title=title or code.upper(),
         cover=_abs_url(cover, FANZA_BASE_URL) if cover else "",
         date=(_dmm_field(page, ("発売日", "配信開始日", "配信日")) or [""])[0],
@@ -520,7 +756,7 @@ def parse_javlibrary_detail(page: str, code: str, url: str) -> dict:
             title = title[: -len(actor)].rstrip()
     runtime = re.sub(r"\D+", "", _javlibrary_item(page, "video_length"))
     return _metadata(
-        code, "javlibrary", url,
+        code, "javlibrary", url, title_language="ja" if "/ja/" in urlparse(url or "").path else "",
         title=title or code.upper(),
         cover=urljoin(url or JAVLIBRARY_BASE_URL, cover) if cover else "",
         date=_javlibrary_item(page, "video_date"),
@@ -955,15 +1191,113 @@ def _load_star_cache() -> dict:
 
 
 def _save_star_cache(data: dict) -> None:
+    """Atomic replace of the whole cache. Prefer ``_update_star_cache``."""
     directory = os.path.dirname(JAVLIBRARY_STARS_FILE) or "."
+    tmp = None
     try:
         os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".javlibrary_stars.", dir=directory)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, JAVLIBRARY_STARS_FILE)
+        tmp = None
     except OSError:
         pass
+    finally:
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
+_STAR_CACHE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _star_cache_file_lock():
+    """In-process lock + advisory file lock (the scan tool runs as its own process)."""
+    with _STAR_CACHE_LOCK:
+        handle = None
+        if fcntl is not None:
+            try:
+                os.makedirs(os.path.dirname(JAVLIBRARY_STARS_FILE) or ".", exist_ok=True)
+                handle = open(JAVLIBRARY_STARS_FILE + ".lock", "a")
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            except OSError:
+                if handle:
+                    handle.close()
+                handle = None
+        try:
+            yield
+        finally:
+            if handle:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                handle.close()
+
+
+def _update_star_cache(entries: dict) -> dict:
+    """Merge ``{key: entry}`` into the freshly loaded cache and save atomically.
+
+    A negative ``{miss_until}`` entry never replaces a resolved star entry
+    (another writer may have resolved it meanwhile). Returns the merged cache.
+    """
+    entries = {k: v for k, v in (entries or {}).items() if k and isinstance(v, dict)}
+    with _star_cache_file_lock():
+        data = _load_star_cache()
+        if not entries:
+            return data
+        for key, entry in entries.items():
+            current = data.get(key)
+            if not entry.get("id") and isinstance(current, dict) and current.get("id"):
+                continue
+            data[key] = entry
+        _save_star_cache(data)
+        return data
+
+
+def _star_entry(star: dict, now: int | None = None) -> dict:
+    return {"id": star["id"], "name": star["name"], "aliases": list(star.get("aliases") or []),
+            "resolved_at": int(now or time.time())}
+
+
+def _star_own_keys(star: dict) -> set:
+    """The star's own name and JavLibrary aliases (also '名（别名）' parts)."""
+    keys = {_name_key(star.get("name")), *(_name_key(a) for a in star.get("aliases") or [])}
+    keys |= {_name_key(x) for x in re.split(r"[()（）]", star.get("name") or "") if x.strip()}
+    keys.discard("")
+    return keys
+
+
+def match_scraped_star(stars: list[dict], name: str) -> dict | None:
+    """Star a scraped name refers to: full-name key first, then parenthesised
+    parts, then (via ``match_javlibrary_star``) the main part."""
+    for key in _star_lookup_keys(name):
+        for star in stars:
+            if key in _star_own_keys(star):
+                return star
+    return match_javlibrary_star(stars, [name])
+
+
+def star_cache_entries_for_cast(stars: list[dict], scraped: list[str] | None = None) -> dict:
+    """Cache entries learned from one JavLibrary cast: each star's own name and
+    aliases, plus scraped names that match a star by key overlap. A scraped
+    name that merely co-occurred (e.g. a role name) is never cached."""
+    now = int(time.time())
+    entries = {}
+    for star in stars:
+        if not star.get("id") or not star.get("name"):
+            continue
+        entry = _star_entry(star, now)
+        for key in _star_own_keys(star):
+            entries.setdefault(key, entry)
+    for name in scraped or []:
+        key = _name_key(name)
+        if not key or key in entries:
+            continue
+        star = match_scraped_star([s for s in stars if s.get("id") and s.get("name")], name)
+        if star:
+            entries[key] = _star_entry(star, now)
+    return entries
 
 
 async def _javlibrary_detail_page(session, code: str) -> tuple[str, str] | None:
@@ -1004,16 +1338,19 @@ async def resolve_javlibrary_star(session, names: list[str], known_codes: list[s
         star = match_javlibrary_star(parse_javlibrary_cast(found[0]), names)
         if star:
             break
+    updates = {}
     if star:
-        entry = {"id": star["id"], "name": star["name"], "aliases": star.get("aliases") or [], "resolved_at": now}
+        entry = _star_entry(star, now)
         for key in set(keys) | {_name_key(star["name"])}:
-            cache[key] = entry
+            updates[key] = entry
     elif tried:
         for key in keys:
-            cache[key] = {"miss_until": now + _STAR_NEGATIVE_TTL}
-    if star or tried:
-        _save_star_cache(cache)
-    return cache[_name_key(star["name"])] if star else None
+            updates[key] = {"miss_until": now + _STAR_NEGATIVE_TTL}
+    if updates:
+        # Merge into freshly loaded data: the snapshot above predates the
+        # network calls and other writers (scrapes, scan tool) may have saved.
+        _update_star_cache(updates)
+    return updates[_name_key(star["name"])] if star else None
 
 
 async def fetch_javlibrary_star_works(session, star: dict, pages: int = 1) -> list[dict]:
@@ -1077,8 +1414,10 @@ def metadata_source_order() -> list[str]:
     return order or ["javdb", "javbus", "javlibrary"]
 
 
-async def _fetch_from_sources(session, code: str, errors: list[str]) -> dict | None:
+async def _fetch_from_sources(session, code: str, errors: list[str], tried: list[str] | None = None) -> dict | None:
     for source in metadata_source_order():
+        if tried is not None:
+            tried.append(source)
         try:
             meta = await FETCHERS[source](session, code)
             # Every fetcher result passes the same gate; invalid => next source.
@@ -1088,15 +1427,89 @@ async def _fetch_from_sources(session, code: str, errors: list[str]) -> dict | N
     return None
 
 
+# Actor names follow JavLibrary (FOW's most trusted source): when the metadata
+# came from another source, one bounded JavLibrary lookup supplies the cast.
+JAVLIBRARY_ACTOR_LOOKUP = os.environ.get("SCRAPE_JAVLIBRARY_ACTORS", "1").strip().lower() not in ("0", "false", "no", "off")
+JAVLIBRARY_ACTOR_TIMEOUT = float(os.environ.get("SCRAPE_JAVLIBRARY_ACTOR_TIMEOUT", "150") or 150)
+
+
+async def javlibrary_cast_lookup(session, code: str, timeout: float | None = None) -> tuple[list[dict] | None, str]:
+    """(JavLibrary cast [{id, name, aliases}], "") or (None, reason) for a code.
+
+    One bounded attempt (``_javlibrary_detail_page``); never raises. The page
+    must identify the requested code.
+    """
+    try:
+        found = await asyncio.wait_for(_javlibrary_detail_page(session, code),
+                                       JAVLIBRARY_ACTOR_TIMEOUT if timeout is None else timeout)
+    except asyncio.TimeoutError:
+        return None, "timeout"
+    except Exception as exc:
+        return None, f"error: {type(exc).__name__}: {exc}"[:200]
+    if not found:
+        return None, "blocked or no detail page"
+    page, url = found
+    try:
+        page_code = parse_javlibrary_detail(page, code, url).get("page_code")
+    except Exception:
+        page_code = ""
+    if not _codes_match(page_code, code):
+        return None, f"page code mismatch ({page_code or 'none'})"
+    stars = parse_javlibrary_cast(page)
+    return (stars, "") if stars else (None, "no cast listed")
+
+
+async def javlibrary_cast(session, code: str, timeout: float | None = None) -> list[dict] | None:
+    """JavLibrary cast for a code, or None (blocked / not found / no cast)."""
+    return (await javlibrary_cast_lookup(session, code, timeout))[0]
+
+
+async def javlibrary_actor_names(session, code: str, scraped: list[str] | None = None) -> list[str] | None:
+    """JavLibrary (Japanese page) cast names for ``code``, or None when
+    JavLibrary is blocked/unavailable or lists no cast. Learned star-cache
+    entries are merged into the cache (star names/aliases + matching scraped
+    names only)."""
+    stars = await javlibrary_cast(session, code)
+    if not stars:
+        return None
+    try:
+        await asyncio.to_thread(_update_star_cache, star_cache_entries_for_cast(stars, scraped))
+    except Exception:
+        pass  # cache only
+    return _dedupe_list([s["name"] for s in stars if s.get("name")]) or None
+
+
+async def _apply_javlibrary_actors(session, meta: dict, code: str, tried: list[str]) -> dict:
+    if meta.get("source") == "javlibrary":
+        meta["actor_source"] = "javlibrary"
+        return meta
+    # A JavLibrary attempt that already failed in this run was the one bounded try.
+    if not JAVLIBRARY_ACTOR_LOOKUP or "javlibrary" in tried:
+        return meta
+    try:
+        names = await javlibrary_actor_names(session, code, meta.get("actors"))
+    except Exception:
+        names = None
+    if names:
+        meta["scraped_actors"] = list(meta.get("actors") or [])
+        meta["actors"] = names
+        meta["actor_source"] = "javlibrary"
+    return meta
+
+
 async def fetch_metadata(code: str) -> dict:
     code = _normalize_code(code)
-    errors = []
+    errors, tried = [], []
     if _HAS_CURL_CFFI:
         async with _CurlAsyncSession() as session:
-            meta = await _fetch_from_sources(session, code, errors)
+            meta = await _fetch_from_sources(session, code, errors, tried)
+            if meta:
+                meta = await _apply_javlibrary_actors(session, meta, code, tried)
     else:
         async with aiohttp.ClientSession() as session:
-            meta = await _fetch_from_sources(session, code, errors)
+            meta = await _fetch_from_sources(session, code, errors, tried)
+            if meta:
+                meta = await _apply_javlibrary_actors(session, meta, code, tried)
     if meta:
         return meta
     raise ValueError(f"多数据源均未找到番号元数据: {code}; " + "; ".join(errors))
@@ -1107,18 +1520,80 @@ def _xml_text(text) -> str:
     return _XML_INVALID_RE.sub("", str(text or ""))
 
 
+TITLE_TRANSLATION_TARGETS = ("", "zh", "en", "ja")
+_TRANSLATION_TIMEOUT = 15
+_TITLE_CACHE = OrderedDict()
+_TITLE_CACHE_SIZE = 256
+
+
+def _likely_japanese_title(meta: dict) -> bool:
+    # A page's UI language is not necessarily the title's language. Unknown
+    # Han-only titles could be Chinese; only use them with Japanese provenance.
+    language = meta.get("title_language")
+    if language and language != "ja":
+        return False
+    text = meta.get("title") or ""
+    for actor in (meta.get("actors") or []) + (meta.get("scraped_actors") or []):
+        if actor:
+            text = text.replace(actor, "")  # a cast name alone is not evidence
+    text = unicodedata.normalize("NFKC", text)
+    return bool(re.search(r"[ぁ-ゖァ-ヺ]", text) or
+                (language == "ja" and re.search(r"[\u3400-\u9fff]", text)))
+
+
+async def _translate_title(meta: dict, target: str, provider='google_v1', *, key='', region='') -> tuple[str, dict]:
+    """Return the display title and a safe per-scrape outcome (no URL or response body)."""
+    title = meta["title"]
+    def original(status, reason):
+        return title, {"target": target, "status": status, "reason": reason}
+
+    if target not in TITLE_TRANSLATION_TARGETS:
+        raise ValueError("Unsupported title translation target")
+    if not target:
+        return original("disabled", "disabled")
+    if target == "ja":
+        return original("skipped", "keep_original")
+    if not _likely_japanese_title(meta):
+        return original("skipped", "source_not_confirmed_ja")
+    if provider not in title_providers.PROVIDERS:
+        return original("failed", "invalid_provider")
+    if not title_providers.configured(provider, key):
+        return original("failed", "not_configured")
+    if provider == 'azure' and not title_providers.valid_region(region):
+        return original('failed', 'invalid_region')
+    cache_key = (provider, 'ja', target, title)
+    if cache_key in _TITLE_CACHE:
+        _TITLE_CACHE.move_to_end(cache_key)
+        return _TITLE_CACHE[cache_key], {'target': target, 'status': 'translated'}
+    translated, reason = await title_providers.fetch(provider, 'ja', target, title, key, region, _TRANSLATION_TIMEOUT)
+    if reason:
+        return original('failed', reason)
+    if _XML_INVALID_RE.search(translated):
+        return original("failed", "invalid_response")
+    if translated.strip() == title.strip():
+        return original("skipped", "unchanged")
+    # The filename's code is never sent. If prose references additional
+    # catalogue identifiers, do not publish a model-altered identifier either.
+    if sorted(m[0] for m in CODE_RE.finditer(title)) != sorted(m[0] for m in CODE_RE.finditer(translated)):
+        return original("failed", "identifier_changed")
+    _TITLE_CACHE[cache_key] = translated
+    if len(_TITLE_CACHE) > _TITLE_CACHE_SIZE:
+        _TITLE_CACHE.popitem(last=False)
+    return translated, {"target": target, "status": "translated"}
+
+
 def write_nfo(path: Path, meta: dict, video_filename: str) -> None:
     movie = ET.Element("movie")
     def add(tag, text):
         el = ET.SubElement(movie, tag)
         el.text = _xml_text(text)
     display_code = meta.get("local_code") or meta.get("code") or ""
-    title = f"{display_code} {meta.get('title') or ''}".strip()
+    title = f"{display_code} {meta.get('display_title') or meta.get('title') or ''}".strip()
     add("title", title)
     add("originaltitle", meta.get("title") or title)
     add("sorttitle", display_code or title)
-    add("num", display_code)
-    add("id", display_code)
+    add("num", meta.get("code") or display_code)
+    add("id", meta.get("code") or display_code)
     add("premiered", meta.get("date") or "")
     add("releasedate", meta.get("date") or "")
     add("runtime", re.sub(r"\D+", "", str(meta.get("runtime") or "")))
@@ -1141,24 +1616,68 @@ def write_nfo(path: Path, meta: dict, video_filename: str) -> None:
     ET.ElementTree(movie).write(path, encoding="utf-8", xml_declaration=True)
 
 
+MIN_IMAGE_BYTES = 1024
+MAX_IMAGE_BYTES = 30 * 1024 * 1024
+
+
+def _looks_like_image(data: bytes) -> bool:
+    """JPEG/PNG/WebP/GIF magic bytes and at least MIN_IMAGE_BYTES."""
+    if not data or len(data) < MIN_IMAGE_BYTES:
+        return False
+    return (data.startswith(b"\xff\xd8\xff")
+            or data.startswith(b"\x89PNG\r\n\x1a\n")
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+            or data[:6] in (b"GIF87a", b"GIF89a"))
+
+
+def _write_new_file(dest: Path, data: bytes) -> None:
+    try:
+        dest.write_bytes(data)
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+
+
 async def _download_file(url: str, dest: Path) -> bool:
+    """Download an image to ``dest``; False (nothing written) on any failure.
+
+    A network error, HTTP error, HTML error page or tiny placeholder must not
+    abort (and roll back) the whole scrape, so every failure is a soft False.
+    """
     if not url:
         return False
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url, headers={**HEADERS, "Referer": JAVBUS_BASE_URL.rstrip("/") + "/"}, timeout=60) as resp:
-            if resp.status >= 400:
-                return False
-            data = await resp.read()
-    if not data:
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers={**HEADERS, "Referer": JAVBUS_BASE_URL.rstrip("/") + "/"},
+                                   timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                if resp.status >= 400:
+                    return False
+                data = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    data.extend(chunk)
+                    if len(data) > MAX_IMAGE_BYTES:
+                        return False
+        data = bytes(data)
+        if not _looks_like_image(data):
+            return False
+        await asyncio.to_thread(_write_new_file, dest, data)
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception:
         return False
-    await asyncio.to_thread(dest.write_bytes, data)
-    return True
+
+
+_BARE_LANG_STEMS = {"chs", "cht", "sc", "tc", "zh", "chi", "zho", "chn", "gb", "big5", "en", "eng", "ja", "jp", "jpn",
+                    "zh-cn", "zh-tw", "zh-hk", "zh-hans", "zh-hant", "chs&eng", "cht&eng"}
 
 
 def _subtitle_suffix(name: str) -> str:
-    """``foo.chs.srt`` -> ``.chs.srt``; ``foo.srt`` -> ``.srt``."""
+    """``foo.chs.srt`` -> ``.chs.srt``; ``foo.srt`` -> ``.srt``; ``chs.ass`` -> ``.chs.ass``."""
     path = Path(name)
     ext = path.suffix.lower()
+    if path.stem.lower() in _BARE_LANG_STEMS:
+        return f".{path.stem}{ext}"
     parts = path.stem.rsplit(".", 1)
     if len(parts) == 2 and re.fullmatch(r"[A-Za-z]{2,7}(?:[-_][A-Za-z0-9]{2,4})?", parts[1]):
         return f".{parts[1]}{ext}"
@@ -1170,14 +1689,44 @@ def _stem_owns(name: str, stem: str) -> bool:
     return lowered.startswith(stem) and len(lowered) > len(stem) and not lowered[len(stem)].isalnum()
 
 
-def _plan_sidecar_subtitles(source: Path, dest_dir: Path, file_stem: str) -> list[tuple[Path, Path]]:
-    """Subtitle files next to ``source`` that belong to it, with their destinations."""
-    try:
-        entries = sorted(p for p in source.parent.iterdir() if p.is_file())
-    except OSError:
-        return []
-    videos = [p for p in entries if p.suffix.lower() in VIDEO_EXTS or p == source]
-    only_video = all(p == source for p in videos)
+def _member_files(members) -> list[Path]:
+    """Resolved regular (non-symlink) files from a downloader member list."""
+    files = set()
+    for member in members or []:
+        try:
+            path = Path(member)
+            if path.is_symlink() or not path.is_file():
+                continue
+            files.add(path.resolve())
+        except (OSError, ValueError):
+            continue
+    return sorted(files)
+
+
+def _plan_sidecar_subtitles(source: Path, dest_dir: Path, file_stem: str, members=None) -> list[tuple[Path, Path]]:
+    """Subtitle files that belong to ``source``, with their destinations.
+
+    With ``members`` (the downloader task's exact file list) only member
+    subtitles are candidates and only member videos compete for ownership; an
+    ownerless subtitle is claimed only when the task has exactly one video.
+    Without ``members`` (manual/legacy call) only subtitles next to ``source``
+    whose name starts with its stem are taken — never someone else's loose
+    subtitles in a shared download folder.
+    """
+    source = source.resolve()
+    if members is not None:
+        entries = _member_files(members)
+        videos = {p for p in entries if p.suffix.lower() in VIDEO_EXTS}
+        videos.add(source)
+        only_video = len(videos) == 1
+        videos = sorted(videos)
+    else:
+        try:
+            entries = sorted(p for p in source.parent.iterdir() if p.is_file() and not p.is_symlink())
+        except OSError:
+            return []
+        videos = [p for p in entries if p.suffix.lower() in VIDEO_EXTS or p == source]
+        only_video = False
     plan, taken = [], set()
     for sub in entries:
         ext = sub.suffix.lower()
@@ -1258,14 +1807,89 @@ def _run_undo(undo: list) -> None:
             pass
 
 
-async def scrape_movie(source_path: str | Path, output_path: str | Path, parts: list | None = None, code_source: str | None = None) -> dict:
+# Per-destination locks: two scrapes of the same movie must not both see the
+# target files as new (and one's rollback delete the other's output).
+_DEST_LOCKS: dict[str, list] = {}
+
+
+@contextlib.asynccontextmanager
+async def _dest_dir_lock(dest_dir: Path):
+    key = os.path.normcase(str(dest_dir))
+    loop = asyncio.get_running_loop()
+    entry = _DEST_LOCKS.get(key)
+    if entry is None or entry[0] is not loop:
+        entry = [loop, asyncio.Lock(), 0]
+        _DEST_LOCKS[key] = entry
+    entry[2] += 1
+    try:
+        async with entry[1]:
+            yield
+    finally:
+        entry[2] -= 1
+        if entry[2] <= 0 and _DEST_LOCKS.get(key) is entry:
+            del _DEST_LOCKS[key]
+
+
+def _exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _edition_stems(code):
+    return {code, code + '-C', code + '-LTX', code + '-LTX-C'}
+
+
+def _edition_folder(output, proposed, code, stem):
+    # Keep a new edition beside the existing one even if an actor alias changed.
+    if stem not in _edition_stems(code) or not output.is_dir():
+        return proposed
+    matches = []
+    for actor in output.iterdir():
+        folder = actor / code
+        if actor.is_symlink() or not actor.is_dir() or folder.is_symlink() or not folder.is_dir():
+            continue
+        if any(p.suffix.lower() in VIDEO_EXTS and p.stem in _edition_stems(code) and p.stem != stem
+               and not p.is_symlink() and p.is_file() for p in folder.iterdir()):
+            matches.append(folder)
+    if len(matches) > 1 or (matches and proposed.is_dir() and proposed != matches[0]):
+        raise FileExistsError('存在多个可能的作品目录，拒绝自动合并版本')
+    return matches[0] if matches else proposed
+
+
+def _check_edition_peers(folder, code, stem):
+    if not folder.is_dir():
+        return
+    stems = _edition_stems(code)
+    for path in folder.iterdir():
+        if path.suffix.lower() in VIDEO_EXTS and path.stem == stem:
+            raise FileExistsError(f"目标视频已存在，拒绝覆盖: {path}")
+        if path.suffix.lower() != '.nfo':
+            continue
+        try:
+            if (path.stem not in stems or path.stem == stem or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > 4 * 1024 * 1024):
+                raise ValueError('conflicting NFO')
+            movie = ET.parse(path).getroot()
+            if movie.tag != 'movie' or (movie.findtext('num') or movie.findtext('id') or '').strip().upper() not in stems:
+                raise ValueError('movie identity mismatch')
+        except (OSError, ValueError, ET.ParseError) as exc:
+            raise FileExistsError(f'目标 NFO 已存在或无法确认归属，原文件未动: {path}') from exc
+
+
+async def scrape_movie(source_path: str | Path, output_path: str | Path, parts: list | None = None,
+                       code_source: str | None = None, members: list | None = None, *,
+                       title_translation_target: str = "", title_translation_provider: str = 'google_v1',
+                       translation_key: str = '', translation_region: str = '') -> dict:
     """Fetch metadata, write NFO/images (+ sidecar subtitles), then move the video LAST.
 
     ``parts`` (ordered, >= 2 paths) scrapes one multi-part movie: the files are
     moved as ``<STEM>-cd1.ext``, ``<STEM>-cd2.ext`` … (Jellyfin/Kodi stacking).
     ``code_source`` is the file-name part before the part marker
     (e.g. ``IPX-123CH`` for ``IPX-123CH-CD1.mp4``) and is used for the code.
+    ``members`` is the downloader task's exact member file list; subtitles are
+    only taken from it (None = manual call: only stem-matching subtitles).
 
+    An existing destination video or NFO is never overwritten (FileExistsError);
+    an existing poster.jpg/thumb.jpg is kept.
     If anything fails before every video is in place, everything this run
     created is removed and the source video(s) and subtitles are left as they were.
     """
@@ -1286,19 +1910,33 @@ async def scrape_movie(source_path: str | Path, output_path: str | Path, parts: 
         # "IPX-123-C" inside an A/B/C set is part 3, not a subtitle marker.
         code_info = extract_movie_code_info(part_sources[0].name)
     if not code_info["code"]:
-        code_info = extract_movie_code_info(str(source.parent))
+        # Only the immediate folder name; never the whole ancestor path.
+        code_info = extract_movie_code_info(source.parent.name)
+    # Some releases only label the immediate task folder with the edition.
+    folder_info = extract_movie_code_info(source.parent.name)
+    if (code_info['code'] and folder_info['code'] == code_info['code']
+            and folder_info['local_code'].startswith(code_info['code'] + '-LTX')):
+        subtitled = code_info['has_chinese_subtitle'] or folder_info['has_chinese_subtitle']
+        code_info = dict(code_info, local_code=code_info['code'] + '-LTX' + ('-C' if subtitled else ''),
+                         has_chinese_subtitle=subtitled)
     code = code_info["code"]
     if not code:
         raise ValueError(f"无法从文件名/目录名识别番号: {source}")
     meta = await fetch_metadata(code)
     validate_metadata(meta, code, require_page_code=False)
+    meta["display_title"], translation = await _translate_title(meta, title_translation_target, title_translation_provider,
+                                                                key=translation_key, region=translation_region)
     meta["local_code"] = code_info["local_code"] or meta["code"]
     meta["has_chinese_subtitle"] = bool(code_info["has_chinese_subtitle"])
     display_code = meta["local_code"]
     file_stem = _safe_name(display_code, code)
-    actor_folder = _actor_folder_name(meta.get("actors"))
+    from_javlibrary = meta.get("source") == "javlibrary" or meta.get("actor_source") == "javlibrary"
+    meta["actors"] = await asyncio.to_thread(canonical_actor_names, meta.get("actors"), output, from_javlibrary)
+    actor_folder = actor_folder_name(meta.get("actors"))
     folder_name = _safe_name(meta["code"], code)
     dest_dir = output / actor_folder / folder_name
+    if not part_sources:
+        dest_dir = await asyncio.to_thread(_edition_folder, output, dest_dir, folder_name, file_stem)
     extrafanart_dir = dest_dir / "extrafanart"
     if part_sources:
         moves = [(src, dest_dir / f"{file_stem}-cd{i}{src.suffix.lower()}", f"{file_stem}-cd{i}") for i, src in enumerate(part_sources, 1)]
@@ -1308,52 +1946,70 @@ async def scrape_movie(source_path: str | Path, output_path: str | Path, parts: 
     nfo_path = dest_dir / f"{file_stem}.nfo"
     # Jellyfin reads a stacked movie's NFO from the first part's name.
     extra_nfos = [dest_dir / f"{moves[0][2]}.nfo"] if part_sources else []
-    for _, dst, _ in moves:
-        if await asyncio.to_thread(lambda dst=dst: dst.exists() or dst.is_symlink()):
-            raise FileExistsError(f"目标视频已存在，拒绝覆盖: {dst}")
     undo: list = []
     image_results = {"extrafanart": str(extrafanart_dir)}
     subtitles = []
-    try:
-        await asyncio.to_thread(_make_dirs, extrafanart_dir, undo)
-        await asyncio.to_thread(_track_new_file, nfo_path, undo)
-        await asyncio.to_thread(write_nfo, nfo_path, meta, dest_video.name)
-        for extra in extra_nfos:
-            await asyncio.to_thread(_track_new_file, extra, undo)
-            await asyncio.to_thread(write_nfo, extra, meta, dest_video.name)
-        if meta.get("cover"):
-            poster = dest_dir / "poster.jpg"
-            thumb = dest_dir / "thumb.jpg"
-            await asyncio.to_thread(_track_new_file, poster, undo)
-            ok = await _download_file(meta["cover"], poster)
-            image_results["poster"] = str(poster) if ok else ""
-            if ok:
+    async with _dest_dir_lock(dest_dir):
+        for _, dst, _ in moves:
+            if await asyncio.to_thread(_exists, dst):
+                raise FileExistsError(f"目标视频已存在，拒绝覆盖: {dst}")
+        if not part_sources:
+            await asyncio.to_thread(_check_edition_peers, dest_dir, folder_name, file_stem)
+        for nfo in [nfo_path, *extra_nfos]:
+            if await asyncio.to_thread(_exists, nfo):
+                raise FileExistsError(f"目标 NFO 已存在，拒绝覆盖: {nfo}")
+        try:
+            await asyncio.to_thread(_make_dirs, extrafanart_dir, undo)
+            await asyncio.to_thread(_track_new_file, nfo_path, undo)
+            await asyncio.to_thread(write_nfo, nfo_path, meta, dest_video.name)
+            for extra in extra_nfos:
+                await asyncio.to_thread(_track_new_file, extra, undo)
+                await asyncio.to_thread(write_nfo, extra, meta, dest_video.name)
+            poster = dest_dir / f"{file_stem}-poster.jpg"
+            thumb = dest_dir / f"{file_stem}-thumb.jpg"
+            if await asyncio.to_thread(_exists, poster):
+                # Another version of this movie already lives here: keep its art.
+                image_results["poster"] = str(poster)
+                image_results["poster_existing"] = True
+                ok = True
+            elif meta.get("cover"):
+                await asyncio.to_thread(_track_new_file, poster, undo)
+                ok = await _download_file(meta["cover"], poster)
+                image_results["poster"] = str(poster) if ok else ""
+            else:
+                ok = False
+            if await asyncio.to_thread(_exists, thumb):
+                image_results["thumb"] = str(thumb)
+                image_results["thumb_existing"] = True
+            elif ok:
                 await asyncio.to_thread(_track_new_file, thumb, undo)
                 try:
                     await asyncio.to_thread(shutil.copy2, poster, thumb)
                     image_results["thumb"] = str(thumb)
                 except Exception:
                     image_results["thumb"] = ""
-        for src, _, stem in moves:
-            plan = await asyncio.to_thread(_plan_sidecar_subtitles, src, dest_dir, stem)
-            for sub_src, sub_dest in plan:
-                await asyncio.to_thread(_move_no_clobber, sub_src, sub_dest)
-                undo.append(lambda s=sub_src, d=sub_dest: _move_no_clobber(d, s))
-                subtitles.append(str(sub_dest))
-        # The video moves are the very last step; a failed later part moves
-        # the earlier parts back.
-        for src, dst, _ in moves:
-            await asyncio.to_thread(_move_no_clobber, src, dst)
-            undo.append(lambda s=src, d=dst: _move_no_clobber(d, s))
-    except BaseException:
-        await asyncio.to_thread(_run_undo, undo)
-        raise
+            for src, _, stem in moves:
+                plan = await asyncio.to_thread(_plan_sidecar_subtitles, src, dest_dir, stem, members)
+                for sub_src, sub_dest in plan:
+                    await asyncio.to_thread(_move_no_clobber, sub_src, sub_dest)
+                    undo.append(lambda s=sub_src, d=sub_dest: _move_no_clobber(d, s))
+                    subtitles.append(str(sub_dest))
+            # The video moves are the very last step; a failed later part moves
+            # the earlier parts back.
+            for src, dst, _ in moves:
+                await asyncio.to_thread(_move_no_clobber, src, dst)
+                undo.append(lambda s=src, d=dst: _move_no_clobber(d, s))
+        except BaseException:
+            await asyncio.to_thread(_run_undo, undo)
+            raise
     return {
         "ok": True,
         "code": meta["code"],
         "local_code": display_code,
         "has_chinese_subtitle": bool(meta.get("has_chinese_subtitle")),
-        "title": meta.get("title"),
+        "title": meta["display_title"],
+        "originaltitle": meta["title"],
+        "title_translation": translation,
         "source_path": str(source_path),
         "output_path": str(output),
         "save_dir": str(dest_dir),

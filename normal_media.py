@@ -14,7 +14,10 @@ Safety/portability contract:
 * Subtitles must be explicitly supplied, in the video's directory, with its
   exact stem plus optional dot-separated language/flags. No source discovery.
 * NFOs are bounded UTF-8 XML without DTDs/entities. Compatible series NFOs are
-  preserved byte-for-byte; other existing metadata must be identical.
+  preserved byte-for-byte; other existing NFOs must be equivalent (same root
+  kind, provider identity and season/episode) and are never overwritten.
+* Series folders are reused by tvshow.nfo, [tmdbid-X]-style folder tags or a
+  Jellyfin library path; existing Season N / S0N / Specials folders are reused.
 * Atomic publication requires hardlinks within the destination filesystem,
   even when the source requires copy fallback. Never use replacing rename.
 * JPEG poster validation checks size and SOI/EOI magic, not full image decoding.
@@ -22,6 +25,11 @@ Safety/portability contract:
   move_plan verifies the complete publication before source finalization and
   never rolls back destinations after removing any source. It requires Linux
   renameat2(RENAME_NOREPLACE) and owner-controlled private staging directories.
+  Content is verified once: a destination sharing the source inode needs no
+  read; otherwise each source and destination is SHA-256 hashed at most once
+  (a cross-filesystem copy hashes the source while copying). Later checks
+  compare (dev, ino, size, mtime_ns) snapshots, so an owner who rewrites
+  bytes and restores mtime is outside this guarantee.
 * Empty created directories can remain after errors. SIGKILL/power loss can
   leave complete outputs and .normal-media-*.tmp files/directories, including
   captured source files requiring recovery, never a partial final media file.
@@ -94,10 +102,76 @@ def _ids(values):
     return dict(sorted(result.items()))
 
 
+NAME_LIMIT = 160
+OVERVIEW_LIMIT = 100000
+
+
+def _clip(value, limit):
+    """Strip XML-invalid characters and cut to ``limit`` UTF-8 bytes."""
+    if not isinstance(value, str):
+        return ""
+    value = "".join(c for c in value if not (ord(c) < 32 and c not in "\t\n\r" or 0xD800 <= ord(c) <= 0xDFFF
+                                            or ord(c) in {0xFFFE, 0xFFFF}))
+    data = value.encode("utf-8")
+    return value if len(data) <= limit else data[:limit].decode("utf-8", "ignore")
+
+
+def sanitize_episode_metadata(record):
+    """Best-effort clean one library episode record for build_plan.
+
+    Returns a record that passes strict episode validation, or None when the
+    season/episode numbers are missing or out of range (skip it). Oversized
+    Name/Overview are truncated, invalid provider IDs and dates dropped, so one
+    odd library episode can never fail a whole series preview.
+    """
+    if not isinstance(record, dict):
+        return None
+    season, number = record.get("ParentIndexNumber"), record.get("IndexNumber")
+    if type(season) is not int or type(number) is not int or not 0 <= season <= 99 or not 1 <= number <= 999:
+        return None
+    ids = {}
+    raw_ids = record.get("ProviderIds")
+    for key, value in (raw_ids.items() if isinstance(raw_ids, dict) else ()):
+        try:
+            name = next(iter(_ids({key: value})))
+        except ValueError:
+            continue
+        if name not in {str(k).lower() for k in ids}:
+            ids[key] = str(value)  # original key case; build_plan lowercases
+    year = record.get("ProductionYear")
+    if type(year) is not int or not 1800 <= year <= 2199:
+        year = None
+    premiere = record.get("PremiereDate") or None
+    try:
+        if premiere is not None:
+            _text(premiere, "PremiereDate", 64)
+            datetime.date.fromisoformat(premiere[:10])
+    except (ValueError, TypeError):
+        premiere = None
+    return {"Name": _clip(record.get("Name") or "", NAME_LIMIT), "Overview": _clip(record.get("Overview") or "", OVERVIEW_LIMIT),
+            "ProductionYear": year, "PremiereDate": premiere, "ParentIndexNumber": season,
+            "IndexNumber": number, "ProviderIds": dict(sorted(ids.items()))}
+
+
+def provider_match(left, right):
+    """Shared series identity rule: (matched, conflicting provider names).
+
+    When both sides carry a TMDB ID it alone decides; other differing IDs are
+    reported as conflicts for a warning. Otherwise every common ID must agree.
+    """
+    left = {str(k).lower(): str(v) for k, v in (left or {}).items()}
+    right = {str(k).lower(): str(v) for k, v in (right or {}).items()}
+    common = sorted(left.keys() & right.keys())
+    conflicts = [key for key in common if left[key] != right[key]]
+    if "tmdb" in common:
+        return left["tmdb"] == right["tmdb"], [key for key in conflicts if key != "tmdb"]
+    return bool(common) and not conflicts, conflicts
+
+
 def _metadata(value, episode=False):
     if not isinstance(value, dict):
         raise ValueError("metadata must be a dict")
-    title = _text(value.get("Name") or ("" if episode else None), "Name", 160)
+    title = _text(value.get("Name") or ("" if episode else None), "Name", NAME_LIMIT)
     if not episode and not title.strip():
         raise ValueError("A metadata title is required")
     year = value.get("ProductionYear")
@@ -111,7 +185,7 @@ def _metadata(value, episode=False):
         except ValueError as exc:
             raise ValueError("Invalid PremiereDate") from exc
     result = {"Name": title, "ProductionYear": year, "ProviderIds": _ids(value.get("ProviderIds") or {}),
-              "Overview": _text(value.get("Overview") or "", "Overview", 100000),
+              "Overview": _text(value.get("Overview") or "", "Overview", OVERVIEW_LIMIT),
               "ImageUrl": _text(value.get("ImageUrl") or "", "ImageUrl", 8192), "PremiereDate": premiere}
     if episode:
         for key, low, high in (("ParentIndexNumber", 0, 99), ("IndexNumber", 1, 999)):
@@ -124,6 +198,15 @@ def _metadata(value, episode=False):
         if not isinstance(episodes, list) or len(episodes) > 10000:
             raise ValueError("Invalid Episodes")
         result["Episodes"] = [_metadata(record, episode=True) for record in episodes]
+        # Container paths of library Series folders that Jellyfin matched by
+        # provider ID (mapped by the service). Candidates only: build_plan
+        # still refuses paths outside output_root, raw release folders and
+        # more than one distinct match.
+        paths = value.get("SeriesPaths") or []
+        if not isinstance(paths, list) or len(paths) > 20:
+            raise ValueError("Invalid SeriesPaths")
+        if paths:
+            result["SeriesPaths"] = sorted({_path(path) for path in paths})
     return result
 
 
@@ -217,7 +300,9 @@ def _read_small(path, limit=MAX_NFO_BYTES):
     return data
 
 
-def _parse_nfo(data):
+def _parse_nfo(data, strict=True):
+    """Parse a bounded NFO. strict=False skips odd/conflicting provider IDs
+    (third-party NFO savers) instead of rejecting the whole document."""
     if len(data) > MAX_NFO_BYTES:
         raise ValueError("Oversized NFO")
     try:
@@ -228,18 +313,50 @@ def _parse_nfo(data):
     except (UnicodeError, ET.ParseError) as exc:
         raise ValueError("Invalid UTF-8/XML NFO") from exc
     ids = {}
-    for node in root.findall("uniqueid"):
-        new = _ids({node.get("type", ""): node.text or ""})
+    nodes = [(node.get("type", ""), node.text or "") for node in root.findall("uniqueid")]
+    nodes += [(provider, node.text or "") for provider in ("tmdb", "tvdb", "imdb") for node in root.findall(provider + "id")]
+    for provider, value in nodes:
+        try:
+            new = _ids({provider: value})
+        except ValueError:
+            if strict:
+                raise
+            continue
         if any(key in ids and ids[key] != val for key, val in new.items()):
-            raise ValueError("Conflicting NFO IDs")
-        ids.update(new)
-    for provider in ("tmdb", "tvdb", "imdb"):
-        for node in root.findall(provider + "id"):
-            new = _ids({provider: node.text or ""})
-            if provider in ids and ids[provider] != new[provider]:
+            if strict:
                 raise ValueError("Conflicting NFO IDs")
-            ids.update(new)
+            continue
+        ids.update(new)
     return text, root, ids
+
+
+def _nfo_number(root, field):
+    value = (root.findtext(field) or "").strip()
+    return int(value) if re.fullmatch(r"\d{1,4}", value) else None
+
+
+def _nfo_equivalent(existing, planned):
+    """An existing NFO (e.g. rewritten by Jellyfin's NFO saver) is accepted
+    instead of our planned bytes when it parses, has the same root kind,
+    carries the planned provider identity and, for episodes, the same
+    season/episode numbers. It is never overwritten."""
+    try:
+        _, old_root, old_ids = _parse_nfo(existing, strict=False)
+        _, new_root, new_ids = _parse_nfo(planned)
+    except ValueError:
+        return False
+    if old_root.tag != new_root.tag:
+        return False
+    if new_ids and not provider_match(new_ids, old_ids)[0]:
+        return False
+    if new_root.tag == "episodedetails":
+        return all(_nfo_number(old_root, field) == _nfo_number(new_root, field) is not None
+                   for field in ("season", "episode"))
+    return True
+
+
+def _document_matches(existing, data, category):
+    return existing == data or (category == "metadata_written" and _nfo_equivalent(existing, data))
 
 
 def _same_identity(left, right):
@@ -247,29 +364,154 @@ def _same_identity(left, right):
     return bool(common) and all(left[key] == right[key] for key in common)
 
 
-def _series_target(output_root, default, sources, ids):
-    matches = []
+_FOLDER_ID = re.compile(r"(?i)[\[{](tmdb|tvdb|imdb)(?:id)?[-=]([a-z0-9][a-z0-9._-]{0,63})[\]}]")
+
+
+def _folder_ids(name):
+    """Jellyfin folder-name provider tags: [tmdbid-1] / [tvdbid-2] / {imdb-tt3}."""
+    ids = {}
+    for provider, value in _FOLDER_ID.findall(name):
+        provider = provider.lower()
+        if provider in ids and ids[provider] != value:
+            return {}
+        ids[provider] = value
+    return ids
+
+
+def _read_series_nfo(folder):
+    """(text, tree, ids) for a valid tvshow.nfo, None when absent, False when
+    present but unusable (never overwritten)."""
+    try:
+        text, tree, ids = _parse_nfo(_read_small(str(Path(folder) / "tvshow.nfo")))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return False
+    return (text, tree, ids) if tree.tag == "tvshow" else False
+
+
+def _series_target(output_root, default, sources, ids, library_dirs=()):
+    """Find the one canonical existing series folder for these provider IDs.
+
+    Matches (a) a compatible tvshow.nfo, (b) [tmdbid-X]/[tvdbid-X]/[imdbid-X]
+    folder-name tags and (c) library Series folders Jellyfin matched by
+    provider ID (already mapped to container paths). Raw release folders are
+    never canonical. More than one distinct match is refused; a new folder is
+    used only when nothing matches. Returns (folder, nfo_text, nfo_tree,
+    nfo_ids, warnings).
+    """
+    warnings = []
+    found = {}
+    root = Path(output_root)
+
+    def raw(folder):
+        name = Path(folder).name
+        return (any(Path(source).is_relative_to(folder) for source in sources)
+                or bool(_SEASON.search(name) or _EP.search(name)))
+
     with _directory(output_root) as fd:
+        names = []
         for name in sorted(os.listdir(fd)):
-            folder = str(Path(output_root) / name)
-            # Raw release directories are not canonical libraries, even if
-            # Jellyfin has already saved a matching series NFO in them.
-            if any(Path(source).is_relative_to(folder) for source in sources) or _SEASON.search(name) or _EP.search(name):
-                continue
             try:
-                if not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
-                    continue
-                text, tree, existing_ids = _parse_nfo(_read_small(str(Path(folder) / "tvshow.nfo")))
-            except (OSError, ValueError):
-                continue  # unrelated malformed NFOs are never overwritten
+                if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    names.append(name)
+            except OSError:
+                continue
+    for name in names:
+        folder = str(root / name)
+        # Raw release directories are not canonical libraries, even if
+        # Jellyfin has already saved a matching series NFO in them.
+        if raw(folder):
+            continue
+        nfo = _read_series_nfo(folder)
+        if nfo:
+            existing_ids = nfo[2]
+            matched, conflicts = provider_match(ids, existing_ids)
             common = ids.keys() & existing_ids.keys()
-            if tree.tag == "tvshow" and any(ids[key] == existing_ids[key] for key in common) and not _same_identity(ids, existing_ids):
+            if matched:
+                found[folder] = nfo
+                if conflicts:
+                    warnings.append(f"Existing series {name}: same TMDB ID but different {', '.join(conflicts)} ID; matched by TMDB")
+                continue
+            if "tmdb" not in common and any(ids[key] == existing_ids[key] for key in common):
                 raise ValueError(f"Contradictory provider IDs for existing series: {folder}")
-            if tree.tag == "tvshow" and _same_identity(ids, existing_ids):
-                matches.append((folder, text, tree, existing_ids))
-    if len(matches) > 1:
-        raise ValueError("Multiple series directories have the same provider IDs")
-    return matches[0] if matches else (default, None, None, {})
+            if common:
+                continue  # its NFO identifies a different series
+        name_ids = _folder_ids(name)
+        if name_ids:
+            matched, conflicts = provider_match(ids, name_ids)
+            if matched:
+                found[folder] = nfo or None
+                if conflicts:
+                    warnings.append(f"Existing series {name}: same TMDB ID but different {', '.join(conflicts)} ID in folder name; matched by TMDB")
+    for path in library_dirs:
+        candidate = Path(path)
+        if not candidate.is_relative_to(root) or candidate == root:
+            warnings.append(f"Jellyfin series folder outside the output root was not reused: {path}")
+            continue
+        if raw(path) or _RELEASE.search(candidate.name):
+            warnings.append(f"Jellyfin series folder looks like a raw release folder; not reused: {path}")
+            continue
+        try:
+            with _directory(path):
+                pass
+        except FileNotFoundError:
+            warnings.append(f"Jellyfin series folder no longer exists; not reused: {path}")
+            continue
+        except ValueError:
+            warnings.append(f"Unsafe Jellyfin series folder (symlink/non-directory); not reused: {path}")
+            continue
+        if path in found:
+            continue
+        nfo = _read_series_nfo(path)
+        if nfo and not provider_match(ids, nfo[2])[0]:
+            raise ValueError(f"Jellyfin series folder has a conflicting tvshow.nfo: {path}")
+        found[path] = nfo or None
+    if len(found) > 1:
+        raise ValueError("Multiple series directories match the provider IDs: " + ", ".join(sorted(found)))
+    if not found:
+        return default, None, None, {}, warnings
+    folder, nfo = next(iter(found.items()))
+    return (folder, *nfo, warnings) if nfo else (folder, None, None, {}, warnings)
+
+
+_SEASON_DIR = re.compile(r"(?i)^(?:season[ ._-]*(\d{1,3})|s(\d{1,3}))$")
+
+
+def _season_number(name):
+    if name.strip().lower() == "specials":
+        return 0
+    match = _SEASON_DIR.fullmatch(name.strip())
+    return int(match[1] or match[2]) if match else None
+
+
+def _season_dirs(output_dir):
+    """Existing season subfolders of a reused series folder, by number."""
+    found = {}
+    try:
+        with _directory(output_dir) as fd:
+            for name in os.listdir(fd):
+                number = _season_number(name)
+                if number is None:
+                    continue
+                try:
+                    if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                        found.setdefault(number, []).append(name)
+                except OSError:
+                    continue
+    except FileNotFoundError:
+        return {}
+    return found
+
+
+def _season_folder(existing, season):
+    canonical = f"Season {season:02}"
+    names = sorted(existing.get(season, []))
+    if not names or canonical in names:
+        return canonical
+    if len(names) > 1:
+        raise ValueError(f"Several existing folders for season {season}: {', '.join(names)}")
+    return names[0]
 
 
 def _nfo(tag, title, year, ids, overview="", season=None, episode=None, premiere=None):
@@ -288,6 +530,29 @@ def _nfo(tag, title, year, ids, overview="", season=None, episode=None, premiere
         ET.SubElement(root, "aired" if tag == "episodedetails" else "premiered").text = premiere[:10]
     ET.indent(root, space="  ")
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def _in_extras_dir(source, task_root, allowed_source_roots):
+    """Samples/Trailers/Extras folder *inside* the task, not an ancestor.
+
+    Only directory components below task_root count; without a task root,
+    only components below the authorising directory roots (their common
+    ancestor, so sibling 'Season 01' + 'Samples' authorisations still see
+    'Samples'). A show literally named 'Extras' or a downloader category
+    directory called 'extras' is therefore never mistaken for an extras
+    folder. Files authorised as exact files have no task-owned directories.
+    """
+    path = Path(source)
+    base = None
+    if task_root is not None and path.is_relative_to(task_root) and path != Path(task_root):
+        base = Path(task_root)
+    else:
+        dir_roots = [r for r in allowed_source_roots if r != source and not Path(r).is_file()]
+        if any(path.is_relative_to(r) for r in dir_roots):
+            base = Path(os.path.commonpath(dir_roots))
+    if base is None:
+        return False
+    return any(part.lower() in _EXTRA_DIRS for part in path.relative_to(base).parts[:-1])
 
 
 def build_plan(files: list[str], metadata: dict, kind: Literal["tv", "movie"],
@@ -318,7 +583,9 @@ def build_plan(files: list[str], metadata: dict, kind: Literal["tv", "movie"],
     existing_series = None
     warnings = []
     if kind == "tv":
-        output_dir, existing_series, tree, old_ids = _series_target(output_root, output_dir, files, ids)
+        output_dir, existing_series, tree, old_ids, target_warnings = _series_target(
+            output_root, output_dir, files, ids, metadata.get("SeriesPaths", []))
+        warnings.extend(target_warnings)
         if tree is not None:
             title = _safe_name(_text(tree.findtext("title") or title, "existing title", 160))
             old_year = tree.findtext("year")
@@ -342,7 +609,7 @@ def build_plan(files: list[str], metadata: dict, kind: Literal["tv", "movie"],
     for source in supplied:
         if _incomplete(source, supplied):
             skipped.append({"source": source, "reason": "incomplete"})
-        elif _EXTRA_STEM.search(Path(source).stem) or any(part.lower() in _EXTRA_DIRS for part in Path(source).parts[:-1]):
+        elif _EXTRA_STEM.search(Path(source).stem) or _in_extras_dir(source, task_root, allowed_source_roots):
             skipped.append({"source": source, "reason": "sample_or_trailer"})
         elif Path(source).suffix.lower() not in _VIDEO | _SUBTITLE:
             skipped.append({"source": source, "reason": "unsupported_extension"})
@@ -363,15 +630,15 @@ def build_plan(files: list[str], metadata: dict, kind: Literal["tv", "movie"],
     except FileNotFoundError:
         pass
     else:
-        _parse_nfo(existing)
-        if existing != nfos[0]["content"].encode("utf-8"):
+        if not _document_matches(existing, nfos[0]["content"].encode("utf-8"), "metadata_written"):
             raise ValueError(f"Conflicting existing NFO: {nfos[0]['path']}")
+    seasons = _season_dirs(output_dir) if kind == "tv" else {}
     for video in videos:
         info = {"source": video}
         if kind == "tv":
             season, episode = _episode(video)
             info.update(season=season, episode=episode)
-            target = Path(output_dir) / f"Season {season:02}" / f"{title} - S{season:02}E{episode:02}"
+            target = Path(output_dir) / _season_folder(seasons, season) / f"{title} - S{season:02}E{episode:02}"
             records = [record for record in metadata.get("Episodes", [])
                        if record.get("ParentIndexNumber") == season and record.get("IndexNumber") == episode]
             if len(records) > 1:
@@ -500,7 +767,7 @@ def _publish_bytes(parent_fd, name, data, created, destination):
         os.unlink(temporary, dir_fd=parent_fd)
 
 
-def _publish_source(source, expected, parent_fd, name, created, destination):
+def _publish_source(source, expected, parent_fd, name, created, destination, digests=None):
     temporary = ".normal-media-" + uuid.uuid4().hex + ".tmp"
     made_temporary = False
     try:
@@ -508,6 +775,7 @@ def _publish_source(source, expected, parent_fd, name, created, destination):
             if _snapshot(src) != expected:
                 raise ValueError(f"Source changed since planning: {source}")
             method = "linked"
+            digest = None
             try:
                 os.link(Path(source).name, temporary, src_dir_fd=src_parent, dst_dir_fd=parent_fd, follow_symlinks=False)
                 made_temporary = True
@@ -515,12 +783,17 @@ def _publish_source(source, expected, parent_fd, name, created, destination):
                 if exc.errno not in {errno.EXDEV, errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.EMLINK}:
                     raise
                 method = "copied"
+                # Hash the bytes while copying them, so a move never rereads
+                # a cross-filesystem source just to verify the copy.
+                digest = hashlib.sha256() if digests is not None else None
                 fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent_fd)
                 made_temporary = True
                 with os.fdopen(fd, "wb") as stream:
                     offset = 0
                     while block := os.pread(src, 1024 * 1024, offset):
                         stream.write(block)
+                        if digest is not None:
+                            digest.update(block)
                         offset += len(block)
                     stream.flush()
                     os.fsync(stream.fileno())
@@ -533,6 +806,8 @@ def _publish_source(source, expected, parent_fd, name, created, destination):
                 raise OSError("Incomplete staged media")
             if _snapshot(src) != expected:
                 raise ValueError("Source changed during transfer")
+            if digest is not None and digests is not None:
+                digests[source] = digest.digest()  # stat unchanged across the whole read
             _commit(parent_fd, temporary, name, created, destination)
             return method
     finally:
@@ -564,7 +839,7 @@ def _existing_poster_wins(plan, poster_bytes):
     return (poster_bytes, False) if existing == poster_bytes else (None, True)
 
 
-def _preflight(plan, poster_bytes=None):
+def _preflight(plan, poster_bytes=None, move_state=None):
     """Check every destination before making even an output subdirectory."""
     for item in plan["files"]:
         try:
@@ -572,7 +847,9 @@ def _preflight(plan, poster_bytes=None):
                 pass
         except FileNotFoundError:
             continue
-        if not _files_equal(item["source"], item["destination"]):
+        equal = (_media_verified(plan, item, move_state)[0] if move_state is not None
+                 else _files_equal(item["source"], item["destination"]))
+        if not equal:
             raise ValueError(f"Conflicting existing media: {item['destination']}")
     for path, data, category in _documents(plan, poster_bytes):
         if category == "metadata_written":
@@ -581,7 +858,9 @@ def _preflight(plan, poster_bytes=None):
             existing = _read_small(path, max(MAX_NFO_BYTES, len(data)))
         except FileNotFoundError:
             continue
-        if existing != data:
+        # An equivalent NFO (same kind, provider IDs, season/episode), e.g.
+        # rewritten by Jellyfin after a partial move, does not block a retry.
+        if not _document_matches(existing, data, category):
             raise ValueError(f"Conflicting existing metadata/poster: {path}")
 
 
@@ -626,6 +905,9 @@ def move_plan(plan: dict, poster_bytes: bytes | None = None) -> dict:
     housekeeping separately; unrelated files/empty siblings are never scanned.
     An existing different poster.jpg is preserved (poster_preserved_existing
     plus a warning) rather than failing the import.
+    NFO/poster outputs are verified once at the pre-removal barrier; later
+    rewrites (Jellyfin realtime monitor / NFO saver) become warnings. Before
+    each source removal only that member's media destination is rechecked.
     A completed move cannot be replayed with the old (now stale) source plan.
     Permission preflight is advisory; unsupported safe rename fails closed.
     """
@@ -651,9 +933,13 @@ def _execute_plan(plan, poster_bytes, *, move):
         if fresh != plan:
             raise ValueError("Plan has been changed or is stale; build a new plan")
         poster_bytes, poster_kept = _existing_poster_wins(plan, poster_bytes)
-        _preflight(plan, poster_bytes)
+        # Move verification caches: each source/destination byte is hashed at
+        # most once per move, and never when destination and source share an
+        # inode; later checks compare stat snapshots.
+        move_state = {"digests": {}, "dest_digests": {}} if move else None
+        _preflight(plan, poster_bytes, move_state)
         if move:
-            move_state = _move_preflight(plan, poster_bytes)
+            _move_preflight(plan, poster_bytes, move_state)
         _root_unchanged(root, root_fd)
         result = {"output_dir": plan["output_dir"], "linked": 0, "copied": 0,
                   "existing": 0, "metadata_written": 0, "poster_written": 0,
@@ -669,9 +955,10 @@ def _execute_plan(plan, poster_bytes, *, move):
                           directory_cleanup_errors=[])
         created = []
         try:
-            _apply(plan, root_fd, result, created, poster_bytes)
+            _apply(plan, root_fd, result, created, poster_bytes, move_state)
             if move:
                 _finalize_move(plan, root_fd, result, move_state, poster_bytes)
+                _metadata_change_warnings(move_state, result)
                 _prune_move_directories(move_state, result)
         except Exception as exc:
             result["rolled_back"] = 0
@@ -702,10 +989,10 @@ def _execute_plan(plan, poster_bytes, *, move):
         return result
 
 
-def _move_preflight(plan, poster_bytes):
+def _move_preflight(plan, poster_bytes, move_state):
     sources = {item["source"]: item["destination"] for item in plan["files"]}
     source_ids = {}
-    move_state = {"digests": {}, "parents": {}, "directories": {}}
+    move_state.update(parents={}, directories={})
     for source in sources:
         identity = tuple(plan["source_state"][source][:2])
         if identity in source_ids:
@@ -720,7 +1007,8 @@ def _move_preflight(plan, poster_bytes):
                     {0, directory_state.st_uid, os.fstat(fd).st_uid}):
                 raise PermissionError(f"Sticky source parent forbids removal: {source}")
             move_state["parents"][source] = _snapshot(parent)[:2]
-            move_state["digests"][source] = _digest(fd, plan["source_state"][source])
+            if _snapshot(fd) != plan["source_state"][source]:
+                raise ValueError(f"Source changed since planning: {source}")
         if source not in plan["allowed_source_roots"] and plan.get("task_root") is not None:
             # Prune only strictly inside the task's own folder: never the task
             # root, a shared save/category directory or a library root.
@@ -765,53 +1053,116 @@ def _digest(fd, expected):
     return digest.digest()
 
 
+def _source_digest(plan, source, move_state):
+    """SHA-256 of a source at its planned stat snapshot, computed at most once
+    per move (or taken from the copy that already read every byte)."""
+    expected = plan["source_state"][source]
+    with _regular(source) as fd:
+        if _snapshot(fd) != expected:
+            raise ValueError(f"Source changed since planning: {source}")
+        digest = move_state["digests"].get(source)
+        if digest is None:
+            digest = move_state["digests"][source] = _digest(fd, expected)
+    return digest
+
+
+def _media_verified(plan, item, move_state):
+    """(equal, destination snapshot): destination is the source's own inode
+    at its planned snapshot (hardlink: no content read), or has the same
+    size and SHA-256. Each destination snapshot is hashed at most once."""
+    source, destination = item["source"], item["destination"]
+    expected = plan["source_state"][source]
+    try:
+        with _regular(destination) as fd:
+            actual = _snapshot(fd)
+            if actual[:2] == expected[:2]:
+                return actual == expected, actual
+            if actual[2] != expected[2]:
+                return False, actual
+            key = (destination, tuple(actual))
+            digest = move_state["dest_digests"].get(key)
+            if digest is None:
+                digest = move_state["dest_digests"][key] = _digest(fd, actual)
+    except FileNotFoundError:
+        return False, None
+    return digest == _source_digest(plan, source, move_state), actual
+
+
 def _check_move_source(plan, source, move_state):
+    # Stat snapshot only: the content was verified once (hash or same inode);
+    # (dev, ino, size, mtime_ns) proves it is the same unchanged file.
     with _regular(source) as fd, _directory(str(Path(source).parent)) as parent:
         if (_snapshot(parent)[:2] != move_state["parents"][source]
-                or _digest(fd, plan["source_state"][source]) != move_state["digests"][source]):
+                or _snapshot(fd) != plan["source_state"][source]):
             raise ValueError(f"Source parent/content changed before removal: {source}")
 
 
-def _check_move_outputs(plan, root_fd, move_state, poster_bytes, source=None):
+def _verify_move_barrier(plan, root_fd, move_state, poster_bytes):
+    """The single full verification before the first source removal: every
+    media destination equals its source, every NFO/poster is in place."""
     _root_unchanged(plan["output_root"], root_fd)
-    snapshots = move_state.setdefault("outputs", {})
+    for item in plan["files"]:
+        _check_move_source(plan, item["source"], move_state)
+    outputs = move_state["outputs"] = {}
     for item in plan["files"]:
         destination = item["destination"]
-        with _regular(destination) as fd:
-            actual = _snapshot(fd)
-            owner = move_state["source_ids"].get(tuple(actual[:2]))
-            if owner is not None and owner != item["source"]:
-                raise ValueError(f"Source aliases another output: {owner} -> {destination}")
-            expected = snapshots.setdefault(destination, actual)
-            if actual != expected:
-                raise ValueError(f"Destination changed before source removal: {destination}")
-            if source is None or source == item["source"]:
-                if _digest(fd, expected) != move_state["digests"][item["source"]]:
-                    raise ValueError(f"Destination content changed before source removal: {destination}")
-    for path, data, _ in _documents(plan, poster_bytes):
+        equal, actual = _media_verified(plan, item, move_state)
+        if actual is None:
+            raise ValueError(f"Destination missing before source removal: {destination}")
+        owner = move_state["source_ids"].get(tuple(actual[:2]))
+        if owner is not None and owner != item["source"]:
+            raise ValueError(f"Source aliases another output: {owner} -> {destination}")
+        if not equal:
+            raise ValueError(f"Destination content changed before source removal: {destination}")
+        outputs[destination] = actual
+    documents = move_state["documents"] = {}
+    for path, data, category in _documents(plan, poster_bytes):
         with _regular(path) as fd:
             actual = _snapshot(fd)
-            if tuple(actual[:2]) in move_state["source_ids"]:
-                raise ValueError(f"Source aliases output metadata/poster: {path}")
-            if actual != snapshots.setdefault(path, actual):
-                raise ValueError(f"Metadata/poster identity changed before source removal: {path}")
-        if _read_small(path, max(MAX_NFO_BYTES, len(data))) != data:
+        if tuple(actual[:2]) in move_state["source_ids"]:
+            raise ValueError(f"Source aliases output metadata/poster: {path}")
+        if not _document_matches(_read_small(path, max(MAX_NFO_BYTES, len(data))), data, category):
             raise ValueError(f"Metadata/poster changed before source removal: {path}")
+        documents[path] = actual
+
+
+def _check_item_output(plan, item, root_fd, move_state):
+    """Before removing one source: only its own media destination, by stat
+    snapshot against the barrier. Metadata rewrites (Jellyfin) are reported
+    as warnings afterwards, never a reason to abort a half-finished move."""
+    _root_unchanged(plan["output_root"], root_fd)
+    destination = item["destination"]
+    with _regular(destination) as fd:
+        actual = _snapshot(fd)
+    owner = move_state["source_ids"].get(tuple(actual[:2]))
+    if owner is not None and owner != item["source"]:
+        raise ValueError(f"Source aliases another output: {owner} -> {destination}")
+    if actual != move_state["outputs"][destination]:
+        raise ValueError(f"Destination changed before source removal: {destination}")
+
+
+def _metadata_change_warnings(move_state, result):
+    for path, expected in move_state.get("documents", {}).items():
+        try:
+            with _regular(path) as fd:
+                actual = _snapshot(fd)
+        except (OSError, ValueError):
+            actual = None
+        if actual != expected:
+            result["warnings"].append(f"Metadata/poster changed after verification (e.g. Jellyfin NFO saver); media move unaffected: {path}")
 
 
 def _finalize_move(plan, root_fd, result, move_state, poster_bytes):
     # A complete barrier, not a verify-one/delete-one interleave: a failure in
     # the last member or document must leave every source intact.
-    for item in plan["files"]:
-        _check_move_source(plan, item["source"], move_state)
-    _check_move_outputs(plan, root_fd, move_state, poster_bytes)
+    _verify_move_barrier(plan, root_fd, move_state, poster_bytes)
     _sync_move_outputs(plan, root_fd, move_state)
     for item in plan["files"]:
         source = item["source"]
         try:
             _check_move_source(plan, source, move_state)
-            _check_move_outputs(plan, root_fd, move_state, poster_bytes, source)
-            _remove_move_source(plan, source, root_fd, result, move_state, poster_bytes)
+            _check_item_output(plan, item, root_fd, move_state)
+            _remove_move_source(plan, item, root_fd, result, move_state)
         except Exception as exc:
             result["source_cleanup_errors"].append({"path": source, "error": str(exc)})
             raise
@@ -827,6 +1178,13 @@ def _sync_move_outputs(plan, root_fd, move_state):
             if _snapshot(fd) != expected:
                 raise ValueError(f"Output changed before durability barrier: {path}")
             os.fsync(fd)
+    for path in move_state["documents"]:
+        try:
+            with _regular(path) as fd:
+                os.fsync(fd)  # a metadata rewrite here is only a warning later
+        except (FileNotFoundError, ValueError):
+            pass
+    for path in list(move_state["outputs"]) + list(move_state["documents"]):
         directory = Path(path).parent
         while directory != root and directory.is_relative_to(root):
             directories.add(str(directory))
@@ -860,11 +1218,12 @@ def _source_name_absent(parent, name):
     raise ValueError("Source pathname was recreated externally; not removed")
 
 
-def _remove_move_source(plan, source, root_fd, result, move_state, poster_bytes):
+def _remove_move_source(plan, item, root_fd, result, move_state):
     # stat()+unlink() on the public source name has an unavoidable replacement
     # race. Capture that name in a private same-filesystem directory instead,
     # verify what was actually captured, and unlink only there. A replacement
     # captured by rename is restored without clobbering, never unlinked.
+    source = item["source"]
     path = Path(source)
     with _directory(str(path.parent)) as parent:
         if _snapshot(parent)[:2] != move_state["parents"][source]:
@@ -880,14 +1239,16 @@ def _remove_move_source(plan, source, root_fd, result, move_state, poster_bytes)
             os.fsync(holding)
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=holding)
             try:
+                # The captured inode must be exactly the verified source
+                # (dev, ino, size, mtime_ns); no second content read.
                 if (not stat.S_ISREG(os.fstat(fd).st_mode)
-                        or _digest(fd, plan["source_state"][source]) != move_state["digests"][source]):
+                        or _snapshot(fd) != plan["source_state"][source]):
                     raise ValueError("Captured source was replaced or changed; not removed")
                 with _directory(str(path.parent)) as current:
                     if _snapshot(current)[:2] != move_state["parents"][source]:
                         raise ValueError("Source parent changed during finalization")
                 _source_name_absent(parent, path.name)
-                _check_move_outputs(plan, root_fd, move_state, poster_bytes, source)
+                _check_item_output(plan, item, root_fd, move_state)
                 state = os.stat(path.name, dir_fd=holding, follow_symlinks=False)
                 if (not stat.S_ISREG(state.st_mode)
                         or [state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns] != plan["source_state"][source]):
@@ -942,22 +1303,32 @@ def _prune_move_directories(move_state, result):
             result["directory_cleanup_errors"].append({"path": directory, "error": str(exc)})
 
 
-def _apply(plan, root_fd, result, created, poster_bytes):
+def _apply(plan, root_fd, result, created, poster_bytes, move_state=None):
     root = plan["output_root"]
+
+    def equal(item):
+        # Move: hash-once verifier (same inode => no read). Import: byte compare.
+        if move_state is not None:
+            return _media_verified(plan, item, move_state)[0]
+        return _files_equal(item["source"], item["destination"])
+
     for item in plan["files"]:
-        if _files_equal(item["source"], item["destination"]):
+        if equal(item):
             result["existing"] += 1
             continue
         with _target_parent(root_fd, root, item["destination"], create=True) as (parent, name):
-            status = _publish_source(item["source"], plan["source_state"][item["source"]], parent, name, created, item["destination"])
+            status = _publish_source(item["source"], plan["source_state"][item["source"]], parent, name, created,
+                                     item["destination"], move_state["digests"] if move_state is not None else None)
             result[status] += 1
     for path, data, category in _documents(plan, poster_bytes):
         try:
             old = _read_small(path, max(MAX_NFO_BYTES, len(data)))
         except FileNotFoundError:
             old = None
-        if old == data:
+        if old is not None and _document_matches(old, data, category):
             result["existing"] += 1
+            if old != data:
+                result["warnings"].append(f"Kept equivalent existing NFO (same provider IDs): {path}")
         else:
             with _target_parent(root_fd, root, path, create=True) as (parent, name):
                 _publish_bytes(parent, name, data, created, path)
@@ -966,11 +1337,11 @@ def _apply(plan, root_fd, result, created, poster_bytes):
         with _regular(item["source"]) as fd:
             if _snapshot(fd) != plan["source_state"][item["source"]]:
                 raise ValueError("Source changed during execution")
-        if not _files_equal(item["source"], item["destination"]):
+        if not equal(item):
             raise OSError(f"Destination verification failed: {item['destination']}")
         result["verified"] += 1
-    for path, data, _ in _documents(plan, poster_bytes):
-        if _read_small(path, max(MAX_NFO_BYTES, len(data))) != data:
+    for path, data, category in _documents(plan, poster_bytes):
+        if not _document_matches(_read_small(path, max(MAX_NFO_BYTES, len(data))), data, category):
             raise OSError(f"Metadata/poster verification failed: {path}")
         result["verified"] += 1
     _root_unchanged(root, root_fd)
@@ -1000,13 +1371,19 @@ def _episode(path):
             raise ValueError(f"Ambiguous episode (explicit season/episode required): {path}")
         match = matches[0]
         season, episode = next(iter(seasons)), int(match[1])
-    if re.match(r"(?i)(?:[ ._-]*[ex]\d|[ ._-]+s\d+e|\s*[-+]\s*\d{1,3}(?!\d|p))", stem[match.end():]):
+    if _MULTI_EP_TAIL.match(stem[match.end():]):
         raise ValueError(f"Multi-episode files are explicitly unsupported: {path}")
     if episode == 0 or (seasons and season not in seasons):
         raise ValueError(f"Invalid or conflicting episode: {path}")
     return season, episode
 
 _EP = re.compile(r"(?i)(?<![a-z0-9])(?:s(\d{1,2})e(\d{1,3})|(\d{1,2})x(\d{1,3}))(?!\d)")
+# A second episode right after the first: E06 / -E06 / x06 / -06 / +06 /
+# " S01E06". Codec tokens (x264/x265, h264/h265) and resolutions are not.
+_MULTI_EP_TAIL = re.compile(r"(?i)(?:[ ._-]*e\d{1,3}(?![0-9a-z])"
+                            r"|[ ._-]*x(?!26[45](?!\d))\d{1,3}(?![0-9a-z])"
+                            r"|[ ._-]+s\d{1,2}e\d"
+                            r"|\s*[-+]\s*\d{1,3}(?![0-9a-z]))")
 _SEASON = re.compile(r"(?i)(?<![a-z0-9])(?:s(\d{1,2})|season[ ._-]*(\d{1,2}))(?![a-z0-9])")
 _RELEASE = re.compile(r"(?i)(?<![a-z0-9])(?:\d{3,4}p|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|b[dr]rip|hdtv|dvd(?:rip)?|[xh][ ._-]?26[45]|hevc|avc|remux|complete)(?![a-z0-9])")
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")

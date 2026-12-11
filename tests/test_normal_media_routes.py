@@ -135,17 +135,19 @@ class NormalMediaRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_output_settings_payload_and_routes_preserve_fields(self):
         fields = {"shows_output_path": "/custom/shows", "movies_output_path": "/custom/movies"}
+        public = {**fields, "deepl_api_key_set": False, "google_translate_api_key_set": False,
+                  "azure_translate_key_set": False}
         self.assertTrue(set(fields).issubset(web.SettingsPayload.model_fields))
         self.assertNotIn("shows_output_path", web.SettingsPayload().model_dump(exclude_none=True))
         with patch.object(web.app_core, "save_settings", AsyncMock(return_value=fields), create=True) as save:
             code, data = await self.request("/api/settings", fields)
             self.assertEqual(code, 200)
-            self.assertEqual(data, {"ok": True, "data": fields})
+            self.assertEqual(data, {"ok": True, "data": public})
             save.assert_awaited_once_with(fields)
         with patch.object(web.app_core, "get_settings", AsyncMock(return_value=fields), create=True):
             code, data = await self.request("/api/settings", method="GET")
             self.assertEqual(code, 200)
-            self.assertEqual(data["data"], fields)
+            self.assertEqual(data["data"], public)
 
 
 if __name__ == "__main__":

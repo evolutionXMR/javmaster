@@ -168,7 +168,7 @@ class ScrapeCompletedTaskMultiPartTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(core, "_verify_scrape_result") as verify, \
                 patch.object(core, "_cleanup_task_members", return_value={}) as cleanup:
             await core.scrape_completed_task("t")
-        scraper.assert_awaited_once_with(layout["members"][0], "/downloads/JAV_Sorted", parts=layout["members"], code_source="IPX-123")
+        scraper.assert_awaited_once_with(layout["members"][0], "/downloads/JAV_Sorted", parts=layout["members"], code_source="IPX-123", members=layout["members"])
         self.assertEqual(verify.call_args.args[3], layout["members"])
         cleanup.assert_called_once_with(layout, 2)
 

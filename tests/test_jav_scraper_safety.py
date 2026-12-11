@@ -407,11 +407,12 @@ class ScrapeMovieSafetyTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
     def test_only_video_in_folder_takes_unrelated_subtitles(self):
+        # Ownerless subtitles are only claimed from the task's exact member
+        # list (single-video task); a manual call without members takes none.
         source = self.make("ipx-123_ch.mkv")
-        self.make("random name.eng.ass", b"a")
-        self.make("other.srt", b"b")
-        self.make("notes.txt", b"c")
-        result = run(jav_scraper.scrape_movie(source, self.out))
+        members = [source, self.make("random name.eng.ass", b"a"), self.make("other.srt", b"b"),
+                   self.make("notes.txt", b"c")]
+        result = run(jav_scraper.scrape_movie(source, self.out, members=[str(p) for p in members]))
         dest_dir = self.out / "女優A" / "IPX-123"
         self.assertEqual((dest_dir / "IPX-123-C.eng.ass").read_bytes(), b"a")
         self.assertEqual((dest_dir / "IPX-123-C.srt").read_bytes(), b"b")

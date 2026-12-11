@@ -77,7 +77,11 @@ class NormalMediaMoveTests(unittest.TestCase):
                 media.move_plan(plan)
         self.assertEqual(Path(video).read_bytes(), b"synthetic video bytes")
         self.assertEqual(list(self.output.iterdir()), [])
-    def test_content_change_with_restored_stat_refuses_source_removal(self):
+    def test_content_change_after_verification_refuses_source_removal(self):
+        # Review 3: content is verified once (hash or shared inode); later
+        # checks compare (dev, ino, size, mtime_ns). A same-size rewrite is
+        # caught through mtime. (Restoring mtime by hand is outside the
+        # guarantee; with a hardlink the destination is that same inode.)
         video = self.file("Film.mkv", b"original bytes")
         plan = self.plan([video], "movie")
         previous = Path(video).stat()
@@ -86,7 +90,7 @@ class NormalMediaMoveTests(unittest.TestCase):
         def mutate_after_verification(*args):
             apply(*args)
             Path(video).write_bytes(b"modified bytes")
-            os.utime(video, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            os.utime(video, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000))
 
         with mock.patch.object(media, "_apply", side_effect=mutate_after_verification):
             with self.assertRaises(media.ExecutionError) as caught:

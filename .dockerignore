@@ -7,3 +7,10 @@ __pycache__
 backups/
 docs/private/
 *.bak*
+actor_merge_*
+
+discordbotCONFIG.txt
+docs/plans/
+**/__pycache__
+*.corrupt-*
+*.tmp

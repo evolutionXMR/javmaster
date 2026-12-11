@@ -99,6 +99,7 @@ class BotIntegrationTests(unittest.IsolatedAsyncioTestCase):
         fake_jl = AsyncMock(return_value=("七ツ森りり", jl_works))
         with patch.object(bot, "source_order_for_actress", return_value=["javlibrary", "javdb"]), \
                 patch.object(bot, "fetch_text", AsyncMock(return_value=("<html/>", 200))), \
+                patch.object(bot, "scraper_fetch_text", AsyncMock(return_value=("<html/>", 200))), \
                 patch.object(bot, "parse_javdb_list", return_value=db_works), \
                 patch.object(js, "fetch_javlibrary_actress_works", fake_jl):
             canonical, works, _, warning = await bot.fetch_actress_works("七ツ森りり", limit=10, known_codes=["OLD-001"])

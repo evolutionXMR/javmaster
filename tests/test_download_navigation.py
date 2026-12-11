@@ -76,7 +76,12 @@ class DownloadNavigationTests(unittest.IsolatedAsyncioTestCase):
         async def save(path, value):
             store.clear()
             store.update(value)
-        with patch.object(app_core, "load_json", read), patch.object(app_core, "save_json", save):
+        async def update(path, default, mutate):
+            data = dict(store)
+            replacement = mutate(data)
+            await save(path, data if replacement is None else replacement)
+            return dict(store)
+        with patch.object(app_core, "load_json", read), patch.object(app_core, "save_json", save), patch.object(app_core, "update_json", update):
             await app_core.save_settings({key: "https://ui.example/" for key in keys})
             settings = await app_core.get_settings()
             for key in keys:

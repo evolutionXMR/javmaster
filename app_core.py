@@ -4,7 +4,9 @@ import copy
 import hashlib
 import hmac
 import json
+import errno
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -15,9 +17,10 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import aiohttp
+import title_providers
 
 from config import (
     BOT_TASKS_FILE, CLEANUP_PATH, DATA_DIR, DEFAULT_GOPEED_DOWNLOAD_PATH,
@@ -25,12 +28,17 @@ from config import (
     JAVMASTER_SETTINGS_FILE, WATCHLIST_FILE,
 )
 
-from jav_scraper import scrape_movie as scrape_single_movie
+from jav_scraper import TITLE_TRANSLATION_TARGETS, scrape_movie as scrape_single_movie
 
 ACTRESS_WATCHLIST_FILE = os.environ.get("ACTRESS_WATCHLIST_FILE", f"{DATA_DIR}/actress_watchlist.json")
 SETTINGS_FILE = JAVMASTER_SETTINGS_FILE
 RESOURCE_STATE_FILE = JAVMASTER_RESOURCE_STATE_FILE
-DOTENV_FILE = os.environ.get("JAVMASTER_DOTENV_FILE", os.path.join(os.getcwd(), ".env"))
+try:
+    from config import DOTENV_FILE as _CONFIG_DOTENV_FILE
+except ImportError:  # older config.py
+    _CONFIG_DOTENV_FILE = os.environ.get("JAVMASTER_DOTENV_FILE") or os.path.join(DATA_DIR, ".env")
+# Writable data volume, not the (read-only) image working directory.
+DOTENV_FILE = _CONFIG_DOTENV_FILE
 CODE_RE = re.compile(r"\b[A-Z]{2,8}-\d{2,5}\b")
 NYAA_NS = "{https://sukebei.nyaa.si/xmlns/nyaa}"
 DEFAULT_SETTINGS = {
@@ -66,6 +74,10 @@ DEFAULT_SETTINGS = {
     "aria2_secret_set": False,
     "aria2_download_path": "/downloads",
     "scrape_output_path": "/downloads/JAV_Sorted",
+    "title_translation_target": "",
+    "web_title_translation_target": "",  # independent opt-in; never inherited from NFO
+    "title_translation_provider": "google_v1",
+    "azure_translate_region": "",
     "shows_output_path": "/shows",
     "movies_output_path": "/movies",
     "scrape_remove_task_after_success": False,
@@ -79,7 +91,7 @@ DEFAULT_WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "change-me-now")
 # Kept for backward compatibility with older imports; no longer used for login.
 DEFAULT_WEB_PASSWORD_HASH = hashlib.sha256((WEB_PASSWORD_SALT + DEFAULT_WEB_PASSWORD).encode("utf-8")).hexdigest()
 # Settings keys that must never be sent to the browser.
-SECRET_SETTING_KEYS = ("gopeed_token", "qbittorrent_password", "aria2_secret", "jellyfin_api_key", "web_password_hash", "web_password")
+SECRET_SETTING_KEYS = ("gopeed_token", "qbittorrent_password", "aria2_secret", "jellyfin_api_key", "web_password_hash", "web_password", *title_providers.KEY_FIELDS.values())
 # Completed-task keys remembered for download notifications. Current done
 # tasks are always kept; this only caps tasks that already left the list.
 _COMPLETION_SEEN_CAP = 5000
@@ -91,47 +103,105 @@ def _json_default(default):
     return [] if default is None else copy.deepcopy(default)
 
 
-def _load_json_sync(path, default=None):
-    """Read a JSON state file.
+class JsonStateReadError(OSError):
+    """A JSON state file exists but could not be read safely (update refused)."""
 
-    Writers always replace files atomically, so a decode error means a really
-    corrupt file (or a legacy non-atomic writer). Keep a timestamped copy before
-    falling back to the default, so a following save can never silently destroy
-    the only copy of the user's watchlists.
+
+def _read_json_state(path, default=None):
+    """Read a JSON state file -> (data, problem).
+
+    ``problem`` is None on success / missing file, otherwise a dict with
+    ``kind`` ('os' for read errors, 'decode' for corrupt JSON), ``error`` and
+    ``backup_ok``. A corrupt file gets a timestamped copy first, so a following
+    save can never silently destroy the only copy of the user's watchlists.
     """
     if not os.path.exists(path):
-        return _json_default(default)
+        return _json_default(default), None
     last_exc = None
     for attempt in range(3):
         try:
             with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                return json.load(f), None
+        except FileNotFoundError:
+            return _json_default(default), None
         except (OSError, ValueError) as exc:
             last_exc = exc
             time.sleep(0.05 * (attempt + 1))
+    kind = "decode" if isinstance(last_exc, ValueError) else "os"
+    backup_ok = False
     try:
         backup = f"{path}.corrupt-{int(time.time())}"
         if not os.path.exists(backup):
             shutil.copy2(path, backup)
+        backup_ok = True
         print(f"⚠️ JSON state file unreadable ({last_exc}); kept a copy at {backup}")
     except Exception as exc:  # pragma: no cover - best effort
         print(f"⚠️ JSON state file unreadable ({last_exc}); backup failed: {exc}")
-    return _json_default(default)
+    return _json_default(default), {"kind": kind, "error": last_exc, "backup_ok": backup_ok}
+
+
+def _load_json_sync(path, default=None, strict=False):
+    """Read a JSON state file, falling back to ``default`` when unreadable.
+
+    ``strict`` (used before a read-modify-write) raises JsonStateReadError
+    when the file exists but could not be read (OSError) or its corrupt copy
+    could not be backed up, so the real file is never replaced by
+    default + change.
+    """
+    data, problem = _read_json_state(path, default)
+    if strict and problem and (problem["kind"] == "os" or not problem["backup_ok"]):
+        raise JsonStateReadError(f"JSON 状态文件无法读取，已拒绝覆盖: {path} ({problem['error']})")
+    return data
+
+
+def _compute_umask():
+    # Only at import (single-threaded): os.umask is process-wide, so flipping
+    # it from worker threads would make other threads' new files world-writable.
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
+_UMASK = _compute_umask()
+
+
+def _current_umask():
+    """Process umask captured at import; never changes the umask at runtime."""
+    return _UMASK
+
+
+def _secret_json_files():
+    return {os.path.abspath(SETTINGS_FILE)}
+
+
+def _json_target_mode(path):
+    """Mode for a rewritten JSON file: keep an existing file's mode; new files
+    get 0600 when they hold secrets, else 0666 & ~umask. Secret files never
+    keep group/other bits (an earlier version wrote settings as 0644)."""
+    secret = os.path.abspath(path) in _secret_json_files()
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        mode = None
+    if secret:
+        return 0o600 if mode is None else ((mode & 0o700) | 0o600)
+    return (0o666 & ~_UMASK) if mode is None else mode
 
 
 def _save_json_sync(path, data):
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
+    mode = _json_target_mode(path)
     fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory)
     try:
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=4)
             f.flush()
             os.fsync(f.fileno())
-        try:
-            os.chmod(tmp_path, 0o666 & ~_current_umask())
-        except OSError:
-            pass
         os.replace(tmp_path, path)
     except BaseException:
         try:
@@ -139,12 +209,6 @@ def _save_json_sync(path, data):
         except OSError:
             pass
         raise
-
-
-def _current_umask():
-    mask = os.umask(0)
-    os.umask(mask)
-    return mask
 
 
 async def load_json(path, default=None):
@@ -166,7 +230,8 @@ async def update_json(path, default, mutate):
     """
     async with _JSON_LOCK:
         def _do():
-            data = _load_json_sync(path, default)
+            # strict: never replace a file we failed to read with default+change.
+            data = _load_json_sync(path, default, strict=True)
             replacement = mutate(data)
             if replacement is not None:
                 data = replacement
@@ -313,8 +378,38 @@ async def change_web_password(current_password, new_password, username=None):
     return {"ok": True, "username": new_username}
 
 
-async def get_settings():
-    settings = await load_json(SETTINGS_FILE, {})
+def _url_origin(url):
+    """(scheme, host, port) compared case-insensitively; paths do not count."""
+    text = str(url or "").strip()
+    if not text:
+        return ("", "", None)
+    try:
+        parts = urlsplit(text)
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return ("invalid", text.lower(), None)
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return (scheme, host, port)
+
+
+def _same_origin(a, b):
+    return _url_origin(a) == _url_origin(b)
+
+
+def _env_gopeed_token_for(url):
+    """Env GOPEED_TOKEN only belongs to the env GOPEED_URL's origin."""
+    if not GOPEED_TOKEN:
+        return ""
+    if _same_origin(normalize_gopeed_url(url), normalize_gopeed_url(GOPEED_URL)):
+        return GOPEED_TOKEN
+    return ""
+
+
+def _merge_settings_sync(settings):
+    """Browser-safe effective settings from the raw settings file content."""
     if not isinstance(settings, dict):
         settings = {}
     merged = dict(DEFAULT_SETTINGS)
@@ -339,7 +434,7 @@ async def get_settings():
     merged["gopeed_url"] = str(merged.get("gopeed_url") or GOPEED_URL)
     merged["gopeed_username"] = str(merged.get("gopeed_username") or "")
     merged["gopeed_download_path"] = str(merged.get("gopeed_download_path") or "/app/Downloads/video")
-    merged["gopeed_token_set"] = bool(settings.get("gopeed_token") or GOPEED_TOKEN)
+    merged["gopeed_token_set"] = bool(settings.get("gopeed_token") or _env_gopeed_token_for(merged["gopeed_url"]))
     merged["qbittorrent_url"] = str(merged.get("qbittorrent_url") or "http://192.168.8.88:8080")
     merged["qbittorrent_username"] = str(merged.get("qbittorrent_username") or "")
     merged["qbittorrent_download_path"] = str(merged.get("qbittorrent_download_path") or "/downloads")
@@ -348,6 +443,23 @@ async def get_settings():
     merged["aria2_download_path"] = str(merged.get("aria2_download_path") or "/downloads")
     merged["aria2_secret_set"] = bool(settings.get("aria2_secret"))
     merged["scrape_output_path"] = str(merged.get("scrape_output_path") or "/downloads/JAV_Sorted")
+    if merged["title_translation_target"] not in TITLE_TRANSLATION_TARGETS:
+        merged["title_translation_target"] = ""
+    if merged["web_title_translation_target"] not in TITLE_TRANSLATION_TARGETS:
+        merged["web_title_translation_target"] = ""
+    # A pre-provider opt-in was ONLY to the local service, even if its URL is now unset.
+    if 'title_translation_provider' not in settings and merged['title_translation_target']:
+        merged['title_translation_provider'] = 'local'
+    provider = merged['title_translation_provider']
+    if provider not in title_providers.PROVIDERS:
+        provider = merged['title_translation_provider'] = ''  # corrupt setting: no outbound calls
+    for field in title_providers.KEY_FIELDS.values():
+        merged[field + '_set'] = title_providers.valid_key(settings.get(field))
+    key = settings.get(title_providers.KEY_FIELDS.get(provider), '')
+    merged['title_translation_configured'] = title_providers.configured(provider, key)
+    merged['title_translation_local_configured'] = title_providers.configured('local')
+    if not title_providers.valid_region(merged['azure_translate_region']):
+        merged['azure_translate_region'] = ''
     merged["scrape_remove_task_after_success"] = bool(merged.get("scrape_remove_task_after_success", False))
     merged["download_completion_notify_enabled"] = bool(merged.get("download_completion_notify_enabled", True))
     merged["jellyfin_enabled"] = bool(merged.get("jellyfin_enabled", False))
@@ -359,54 +471,124 @@ async def get_settings():
     return merged
 
 
+async def get_settings():
+    settings = await load_json(SETTINGS_FILE, {})
+    return _merge_settings_sync(settings)
+
+
+async def display_translation_preferences():
+    """Private provider arguments from one coherent snapshot. Never serialize the key."""
+    # The general JSON loader backs up corrupt files. This read-only feature
+    # must not create even a recovery file or emit a per-view log entry.
+    def read_only():
+        try:
+            with open(SETTINGS_FILE, encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, ValueError, RecursionError):
+            return {}
+    raw = await asyncio.to_thread(read_only)
+    raw = raw if isinstance(raw, dict) else {}
+    effective = _merge_settings_sync(raw)
+    provider = effective['title_translation_provider']
+    key = raw.get(title_providers.KEY_FIELDS.get(provider), '')
+    return effective['web_title_translation_target'], provider, key, effective['azure_translate_region']
+
+
+_SETTINGS_ALLOWED_KEYS = frozenset({
+    "language", "discord_enabled", "auto_code_search", "auto_code_search_interval_min", "preview_images", "auto_remove_code_after_push",
+    "code_search_enabled", "code_search_schedule_mode", "code_search_interval_hours", "code_search_daily_time",
+    "actress_search_enabled", "actress_search_schedule_mode", "actress_search_interval_hours", "actress_search_daily_time",
+    "download_client",
+    "gopeed_webui_url", "qbittorrent_webui_url", "aria2_webui_url",
+    "gopeed_url", "gopeed_username", "gopeed_download_path",
+    "qbittorrent_url", "qbittorrent_username", "qbittorrent_download_path",
+    "aria2_url", "aria2_download_path",
+    "scrape_output_path", "scrape_remove_task_after_success", "title_translation_target",
+    "title_translation_provider", "azure_translate_region", "web_title_translation_target",
+    "shows_output_path", "movies_output_path",
+    "download_completion_notify_enabled",
+    "jellyfin_enabled", "jellyfin_url",
+})
+# (url key, secret key, *_set flag, normaliser, default URL) for "secret follows URL".
+_CONNECTION_SECRETS = (
+    ("gopeed_url", "gopeed_token", "gopeed_token_set", lambda u: normalize_gopeed_url(u), lambda: GOPEED_URL),
+    ("qbittorrent_url", "qbittorrent_password", "qbittorrent_password_set", lambda u: normalize_base_url(u), lambda: "http://192.168.8.88:8080"),
+    ("aria2_url", "aria2_secret", "aria2_secret_set", lambda u: str(u or "").strip(), lambda: "http://192.168.8.88:6800/jsonrpc"),
+    ("jellyfin_url", "jellyfin_api_key", "jellyfin_api_key_set", lambda u: normalize_jellyfin_url(u), lambda: ""),
+)
+# Login credentials are only changed by change_web_password().
+_SETTINGS_AUTH_KEYS = ("web_password_hash", "web_username", "web_password_salt", "web_password")
+
+
 async def save_settings(payload):
-    raw = await load_json(SETTINGS_FILE, {})
-    if not isinstance(raw, dict):
-        raw = {}
-    current = await get_settings()
-    allowed = {
-        "language", "discord_enabled", "auto_code_search", "auto_code_search_interval_min", "preview_images", "auto_remove_code_after_push",
-        "code_search_enabled", "code_search_schedule_mode", "code_search_interval_hours", "code_search_daily_time",
-        "actress_search_enabled", "actress_search_schedule_mode", "actress_search_interval_hours", "actress_search_daily_time",
-        "download_client",
-        "gopeed_webui_url", "qbittorrent_webui_url", "aria2_webui_url",
-        "gopeed_url", "gopeed_username", "gopeed_download_path",
-        "qbittorrent_url", "qbittorrent_username", "qbittorrent_download_path",
-        "aria2_url", "aria2_download_path",
-        "scrape_output_path", "scrape_remove_task_after_success",
-        "shows_output_path", "movies_output_path",
-        "download_completion_notify_enabled",
-        "jellyfin_enabled", "jellyfin_url",
-    }
-    for key in allowed:
-        if key in payload:
-            raw[key] = payload[key]
-            current[key] = payload[key]
-    if "gopeed_token" in payload and str(payload["gopeed_token"]).strip():
-        raw["gopeed_token"] = str(payload["gopeed_token"]).strip()
-        raw["gopeed_token_set"] = True
-        current["gopeed_token_set"] = True
-    if "qbittorrent_password" in payload and str(payload["qbittorrent_password"]).strip():
-        raw["qbittorrent_password"] = str(payload["qbittorrent_password"]).strip()
-        raw["qbittorrent_password_set"] = True
-        current["qbittorrent_password_set"] = True
-    if "aria2_secret" in payload and str(payload["aria2_secret"]).strip():
-        raw["aria2_secret"] = str(payload["aria2_secret"]).strip()
-        raw["aria2_secret_set"] = True
-        current["aria2_secret_set"] = True
-    if "jellyfin_api_key" in payload and str(payload["jellyfin_api_key"]).strip():
-        raw["jellyfin_api_key"] = str(payload["jellyfin_api_key"]).strip()
-        raw["jellyfin_api_key_set"] = True
-        current["jellyfin_api_key_set"] = True
+    payload = dict(payload or {})
+    if "title_translation_target" in payload and payload["title_translation_target"] not in TITLE_TRANSLATION_TARGETS:
+        raise ValueError("title_translation_target must be '', 'zh', 'en' or 'ja'")
+    if 'web_title_translation_target' in payload and payload['web_title_translation_target'] not in TITLE_TRANSLATION_TARGETS:
+        raise ValueError("Unsupported display title translation target")
+    if 'title_translation_provider' in payload and payload['title_translation_provider'] not in title_providers.PROVIDERS:
+        raise ValueError('Unsupported title translation provider')
+    if 'azure_translate_region' in payload and not title_providers.valid_region(payload['azure_translate_region']):
+        raise ValueError('Invalid Azure translation region')
+    for field in title_providers.KEY_FIELDS.values():
+        if field in payload and payload[field] != '' and not title_providers.valid_key(payload[field]):
+            raise ValueError('Invalid translation credential')
+    warnings = []
+    bot_token_saved = False
+    # .env first: a failure here (e.g. read-only file) must not lose the other settings.
     if "bot_token" in payload and str(payload["bot_token"]).strip():
-        await update_config_token(str(payload["bot_token"]).strip())
-        raw["bot_token_set"] = True
-        current["bot_token_set"] = True
-    for key, value in DEFAULT_SETTINGS.items():
-        raw.setdefault(key, current.get(key, value))
-    await save_json(SETTINGS_FILE, raw)
-    current["restart_required"] = "bot_token" in payload or "discord_enabled" in payload
-    return current
+        try:
+            await update_config_token(str(payload["bot_token"]).strip())
+            bot_token_saved = True
+        except Exception as exc:
+            warnings.append(f"Discord Bot Token 保存失败（其它设置已保存）: {exc}")
+
+    def _new_secret(key):
+        return key in payload and bool(str(payload[key] or "").strip())
+
+    def _apply(raw):
+        if not isinstance(raw, dict):
+            raw = {}
+        before = dict(raw)
+        current = _merge_settings_sync(before)
+        for field in title_providers.KEY_FIELDS.values():
+            if payload.get(field):  # omitted or empty means preserve existing key
+                raw[field] = payload[field]
+        for key in _SETTINGS_ALLOWED_KEYS:
+            if key in payload:
+                raw[key] = payload[key]
+        for url_key, secret_key, flag, normalize, default_url in _CONNECTION_SECRETS:
+            if _new_secret(secret_key):
+                raw[secret_key] = str(payload[secret_key]).strip()
+                raw[flag] = True
+                continue
+            if url_key not in payload:
+                continue
+            old_url = normalize(before.get(url_key) or default_url())
+            new_url = normalize(payload.get(url_key) or default_url())
+            if not _same_origin(old_url, new_url):
+                # The stored secret belongs to the old server; never send it elsewhere.
+                raw.pop(secret_key, None)
+                raw[flag] = False
+        if bot_token_saved:
+            raw["bot_token_set"] = True
+        for key, value in DEFAULT_SETTINGS.items():
+            raw.setdefault(key, current.get(key, value))
+        # Fresh data is mutated in place: login credentials are left exactly as read.
+        for key in _SETTINGS_AUTH_KEYS:
+            if key in before:
+                raw[key] = before[key]
+            else:
+                raw.pop(key, None)
+        return raw
+
+    saved = await update_json(SETTINGS_FILE, {}, _apply)
+    result = _merge_settings_sync(saved)
+    if bot_token_saved:
+        result["bot_token_set"] = True
+    result["restart_required"] = bot_token_saved or "discord_enabled" in payload
+    result["warnings"] = warnings
+    return result
 
 
 def _quote_env_value(value):
@@ -417,14 +599,23 @@ def _quote_env_value(value):
 
 
 def set_dotenv_value(key, value):
+    """Atomically set KEY=value in DOTENV_FILE (same-dir temp + fsync + rename).
+
+    Keeps the existing file's mode; a new file is created 0600 (it holds the
+    Discord bot token).
+    """
     value = str(value or "")
     if "\n" in value or "\r" in value or "\x00" in value:
         raise ValueError(f"{key} 不能包含换行或空字符")
     path = DOTENV_FILE
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
     lines = []
+    mode = 0o600
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
             lines = f.read().splitlines()
+        mode = stat.S_IMODE(os.stat(path).st_mode)
     out = []
     replaced = False
     for line in lines:
@@ -435,8 +626,31 @@ def set_dotenv_value(key, value):
             out.append(line)
     if not replaced:
         out.append(f"{key}={_quote_env_value(value)}")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(out).rstrip() + "\n")
+    content = "\n".join(out).rstrip() + "\n"
+    fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            if exc.errno not in (errno.EBUSY, errno.EXDEV):
+                raise
+            # A single-file bind mount cannot be replaced; rewrite it in place.
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.unlink(tmp_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _secret_for_override(overrides, raw, url_key, secret_key, saved_url, fallback="", normalize=None):
@@ -477,8 +691,9 @@ async def gopeed_connection_settings(include_secret=False, overrides=None):
         raw = {}
     overrides = overrides or {}
     url = normalize_gopeed_url(overrides.get("gopeed_url") or raw.get("gopeed_url") or GOPEED_URL)
-    # Blank override token keeps the saved/config token only while the URL is unchanged.
-    token = _secret_for_override(overrides, raw, "gopeed_url", "gopeed_token", raw.get("gopeed_url") or GOPEED_URL, GOPEED_TOKEN, normalize=normalize_gopeed_url)
+    # Blank override token keeps the saved/config token only while the URL is
+    # unchanged; the env GOPEED_TOKEN only applies to the env GOPEED_URL origin.
+    token = _secret_for_override(overrides, raw, "gopeed_url", "gopeed_token", raw.get("gopeed_url") or GOPEED_URL, _env_gopeed_token_for(url), normalize=normalize_gopeed_url)
     username = str(overrides.get("gopeed_username") if overrides.get("gopeed_username") is not None else raw.get("gopeed_username") or "").strip()
     download_path = str(overrides.get("gopeed_download_path") if overrides.get("gopeed_download_path") is not None else raw.get("gopeed_download_path") or DEFAULT_GOPEED_DOWNLOAD_PATH).strip()
     data = {"url": url, "username": username, "download_path": download_path, "token_set": bool(token)}
@@ -740,25 +955,66 @@ async def aria2_connection_settings(include_secret=False, overrides=None):
     return data
 
 
+_QB_HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+_ARIA2_GID_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+_GOPEED_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_task_id(client, task_id):
+    """Validate a user-supplied downloader task id for ``client``.
+
+    qBittorrent: a single v1/v2 info-hash (so 'all' or 'h1|h2' are refused),
+    Aria2: a 16-hex GID, Gopeed: [A-Za-z0-9_-]{1,64}.
+    """
+    value = str(task_id or "").strip()
+    pattern = {"qbittorrent": _QB_HASH_RE, "aria2": _ARIA2_GID_RE, "gopeed": _GOPEED_ID_RE}.get(str(client or "").lower())
+    if pattern is None or not pattern.fullmatch(value):
+        raise ValueError("无效的任务 ID")
+    return value
+
+
+def _qb_hashes_problem(endpoint, data):
+    """Central guard: torrents/* calls may only target explicit info-hashes."""
+    if not str(endpoint or "").lstrip("/").startswith("torrents/") or not isinstance(data, dict):
+        return None
+    for key in ("hashes", "hash"):
+        if key in data:
+            parts = str(data.get(key) or "").split("|")
+            if not parts or any(not _QB_HASH_RE.fullmatch(part) for part in parts):
+                return "无效的任务 ID"
+    return None
+
+
 async def qbittorrent_session(conn):
+    """Logged-in aiohttp session; closed again (and the error raised) on failure."""
     session = aiohttp.ClientSession()
-    if conn.get("username") or conn.get("password"):
-        url = f"{conn['url']}/api/v2/auth/login"
-        data = {"username": conn.get("username") or "", "password": conn.get("password") or ""}
-        resp = await session.post(url, data=data, timeout=10)
-        text = await resp.text()
-        # qBittorrent Web API commonly returns 200 "Ok.", 200 "Ok", or 204 No Content
-        # for successful login depending on version/config. Treat all as success.
-        ok_text = text.strip().lower().rstrip(".")
-        if resp.status not in (200, 204) or ok_text not in {"ok", ""}:
-            await session.close()
-            raise RuntimeError(f"qBittorrent login failed: HTTP {resp.status} {text[:120]}")
+    try:
+        if conn.get("username") or conn.get("password"):
+            url = f"{conn['url']}/api/v2/auth/login"
+            data = {"username": conn.get("username") or "", "password": conn.get("password") or ""}
+            async with session.post(url, data=data, timeout=10) as resp:
+                status = resp.status
+                text = await resp.text()
+            # qBittorrent Web API commonly returns 200 "Ok.", 200 "Ok", or 204 No Content
+            # for successful login depending on version/config. Treat all as success.
+            ok_text = text.strip().lower().rstrip(".")
+            if status not in (200, 204) or ok_text not in {"ok", ""}:
+                raise RuntimeError(f"qBittorrent login failed: HTTP {status} {text[:120]}")
+    except BaseException:
+        await session.close()
+        raise
     return session
 
 
 async def qbittorrent_api(endpoint, method="GET", data=None, overrides=None):
+    problem = _qb_hashes_problem(endpoint, data)
+    if problem:
+        return {"error": problem}
     conn = await qbittorrent_connection_settings(include_secret=True, overrides=overrides or {})
-    session = await qbittorrent_session(conn)
+    try:
+        session = await qbittorrent_session(conn)
+    except Exception as exc:
+        return {"error": str(exc) or exc.__class__.__name__}
     try:
         url = f"{conn['url']}/api/v2/{endpoint.lstrip('/')}"
         if method == "GET":
@@ -777,7 +1033,7 @@ async def qbittorrent_api(endpoint, method="GET", data=None, overrides=None):
                     return {"error": f"HTTP {resp.status}: {text[:200]}"}
                 return {"ok": True, "text": text}
     except Exception as exc:
-        return {"error": str(exc)}
+        return {"error": str(exc) or exc.__class__.__name__}
     finally:
         await session.close()
     return {"error": f"Unsupported method {method}"}
@@ -898,7 +1154,10 @@ async def list_tasks(status="running", download_client=None, strict=False):
 
 async def delete_task(task_id, force=True):
     client = await selected_download_client()
-    task_id = str(task_id or "")
+    try:
+        task_id = validate_task_id(client, task_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
     if client == "gopeed":
         return await gopeed_api(f"tasks/{quote(task_id, safe='')}?force={str(force).lower()}", method="DELETE")
     if client == "qbittorrent":
@@ -911,9 +1170,12 @@ async def delete_task(task_id, force=True):
 
 async def pause_task(task_id):
     client = await selected_download_client()
-    task_id = str(task_id or "")
-    if not task_id:
+    if not str(task_id or "").strip():
         return {"error": "missing task id"}
+    try:
+        task_id = validate_task_id(client, task_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
     if client == "gopeed":
         res = await gopeed_api(f"tasks/{quote(task_id, safe='')}/pause", method="PUT")
         if isinstance(res, dict) and res.get("error"):
@@ -933,9 +1195,12 @@ async def pause_task(task_id):
 
 async def resume_task(task_id):
     client = await selected_download_client()
-    task_id = str(task_id or "")
-    if not task_id:
+    if not str(task_id or "").strip():
         return {"error": "missing task id"}
+    try:
+        task_id = validate_task_id(client, task_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
     if client == "gopeed":
         res = await gopeed_api(f"tasks/{quote(task_id, safe='')}/continue", method="PUT")
         if isinstance(res, dict) and res.get("error"):
@@ -1234,8 +1499,15 @@ async def task_display_rows(status="running", download_client=None, strict=False
     for t in tasks:
         if client == "gopeed":
             task_id = t.get("id")
-            detail = (await gopeed_api(f"tasks/{task_id}")).get("data", {}) if task_id else {}
-            stats = (await gopeed_api(f"tasks/{task_id}/stats")).get("data", {}) if task_id else {}
+            detail_resp = await gopeed_api(f"tasks/{quote(str(task_id), safe='')}") if task_id else {}
+            stats_resp = await gopeed_api(f"tasks/{quote(str(task_id), safe='')}/stats") if task_id else {}
+            # A task deleted meanwhile answers data:null; never let it break the list.
+            detail = (detail_resp.get("data") if isinstance(detail_resp, dict) else None) or {}
+            stats = (stats_resp.get("data") if isinstance(stats_resp, dict) else None) or {}
+            if not isinstance(detail, dict):
+                detail = {}
+            if not isinstance(stats, dict):
+                stats = {}
             progress = detail.get("progress") or t.get("progress") or {}
             meta = detail.get("meta") or t.get("meta") or {}
             total = ((meta.get("res") or {}).get("size") or 0)
@@ -1250,7 +1522,7 @@ async def task_display_rows(status="running", download_client=None, strict=False
             total = int(t.get("totalLength") or 0); downloaded = int(t.get("completedLength") or 0); pct = round(downloaded / total * 100, 1) if total else 0; name = aria2_task_name(t)
             rows.append({"id": t.get("gid"), "name": name, "short_name": name[:120], "status": t.get("status") or status, "progress": pct, "progress_text": f"{pct}% ({format_size(downloaded)} / {format_size(total)})", "download_speed_text": format_size(t.get("downloadSpeed", 0)) + "/s", "upload_speed_text": format_size(t.get("uploadSpeed", 0)) + "/s", "downloaded_text": format_size(downloaded), "total_size_text": format_size(total), "active_peers": t.get("connections", 0) or 0, "total_peers": t.get("numSeeders", 0) or 0, "client": client})
         if client in {'gopeed', 'qbittorrent', 'aria2'}:
-            rows[-1].update(classify_task_media(detail if client == 'gopeed' else t, client))
+            rows[-1].update(classify_task_media((detail or t) if client == 'gopeed' else t, client))
     return rows
 
 
@@ -1335,7 +1607,8 @@ def _env_float(name, default):
 # parts cd1/cd2…, A/B/C…) must hold at least this share of the task's bytes.
 SCRAPE_MAIN_VIDEO_RATIO = min(0.99, max(0.5, _env_float("SCRAPE_MAIN_VIDEO_RATIO", 0.9)))
 # Absolute floor so a folder that only holds an ad clip is never "scraped".
-MIN_SCRAPE_VIDEO_BYTES = int(_env_float("SCRAPE_MIN_VIDEO_MB", 300) * 1024 * 1024)
+# Clamped to >= 100 MB so a misconfigured env can never make ad clips "main videos".
+MIN_SCRAPE_VIDEO_BYTES = max(100 * 1024 * 1024, int(_env_float("SCRAPE_MIN_VIDEO_MB", 300) * 1024 * 1024))
 
 
 def _is_under(path, root):
@@ -1383,7 +1656,7 @@ OUTPUT_DIR_NAMES = {'JAV_Sorted', 'MDC_Failed', 'toBeSorted', 'Chinese_Sorted'}
 OUTPUT_DIR_NAMES_LOWER = {x.lower() for x in OUTPUT_DIR_NAMES} | {'javsorted', '国产'}
 # In-progress files written by qBittorrent / Aria2 / Gopeed / browsers.
 DOWNLOAD_TEMP_SUFFIXES = ('.part', '.!qb', '.aria2', '.crdownload', '.tmp', '.gopeed', '.downloading')
-SUBTITLE_EXTENSIONS = {'.srt', '.ass', '.ssa', '.vtt', '.sub', '.idx', '.sup'}
+SUBTITLE_EXTENSIONS = {'.srt', '.ass', '.ssa', '.vtt', '.sub', '.idx', '.sup', '.pgs', '.smi'}
 DOWNLOAD_ROOT = '/downloads'
 
 
@@ -1472,26 +1745,26 @@ async def _task_layout_for_scrape(client, detail):
         task_hash = detail.get('hash')
         if task_hash and save:
             records = await qbittorrent_api('torrents/files', data={'hash': task_hash})
-        if isinstance(records, list) and records:
-            for f in records:
-                if f.get('priority', 1) == 0:
-                    continue
-                name = str(f.get('name') or '').replace('\\', '/').lstrip('/')
-                if not name or '..' in name.split('/'):
-                    raise ValueError('qBittorrent 返回了无效文件路径')
-                members.append(save + '/' + name)
-        else:
-            content = detail.get('content_path') or _join_task_path(save, detail.get('name'))
-            if not content:
-                raise ValueError('qBittorrent 没有返回任务文件路径')
-            mapped = Path(_safe_download_path(content))
-            if mapped.is_dir():
-                # No file list: only accept a folder that is the task's own root.
-                if not root:
-                    raise ValueError('无法确认任务文件清单，且任务没有独立文件夹，已拒绝刮削和清理')
-                members = [str(p) for p in mapped.rglob('*') if p.is_file() and not p.is_symlink()]
-            else:
-                members = [content]
+        if not isinstance(records, list) or not records:
+            # Never fall back to walking the folder: it may hold other tasks'
+            # files or unfinished data. No exact file list -> no scrape/cleanup.
+            err = records.get('error') if isinstance(records, dict) else ''
+            raise ValueError('qBittorrent 没有返回任务文件清单，已拒绝刮削和清理' + (f': {err}' if err else ''))
+        for f in records:
+            if not isinstance(f, dict):
+                raise ValueError('qBittorrent 返回了无效文件清单')
+            if f.get('priority', 1) == 0:
+                continue
+            name = str(f.get('name') or '').replace('\\', '/').lstrip('/')
+            if not name or '..' in name.split('/'):
+                raise ValueError('qBittorrent 返回了无效文件路径')
+            try:
+                progress = float(f.get('progress', 1))
+            except (TypeError, ValueError):
+                progress = 0.0
+            if progress < 1:
+                raise ValueError(f'任务尚未下载完成，拒绝刮削: {name} 进度 {progress * 100:.1f}%')
+            members.append(save + '/' + name)
     elif client == 'aria2':
         bt = detail.get('bittorrent') if isinstance(detail.get('bittorrent'), dict) else {}
         info = bt.get('info') if isinstance(bt.get('info'), dict) else {}
@@ -1508,6 +1781,10 @@ async def _task_layout_for_scrape(client, detail):
     validated = [_validated_member(m) for m in members if m]
     if not validated:
         raise ValueError('没有从任务里识别到任务文件')
+    if client == 'aria2':
+        for member in validated:
+            if os.path.lexists(str(member) + '.aria2'):
+                raise ValueError(f'任务尚未下载完成，拒绝刮削: {member.name}.aria2 仍存在')
     root_path = None
     if root:
         root_path = Path(_safe_download_path(root))
@@ -1528,7 +1805,7 @@ _PART_CODE_RE = re.compile(r'(?<![A-Z0-9])([A-Z]{2,8}-\d{2,5}|FC2-*PPV-*\d{5,8}|
 # with "-C" (Chinese subtitles), so they only count as parts when a complete
 # A, B[, C…] sequence exists (see _part_groups).
 _PART_TAIL_RE = re.compile(
-    r'^(?P<ch>-CH|-C|CH)?(?:[-. ]?(?P<kind>CD|DISC|DISK|DVD|PART|PT)[-. ]?(?P<num>\d{1,2})'
+    r'^(?P<ch>(?:-CH|-C|CH)?[-. ]LTX(?:-CH|-C|CH)?|-CH|-C|CH)?(?:[-. ]?(?P<kind>CD|DISC|DISK|DVD|PART|PT)[-. ]?(?P<num>\d{1,2})'
     r'|-(?P<dnum>\d{1,2})|-?(?P<letter>[A-F]))(?![A-Z0-9])'
 )
 _BARE_PART_RE = re.compile(r'^(?:.*[-_. ])?(?P<kind>CD|DISC|DISK|DVD|PART|PT)[-_. ]?(?P<num>\d{1,2})$')
@@ -1545,7 +1822,10 @@ def _video_part_info(path):
         if not tail:
             return None
         code_key = re.sub(r'[^A-Z0-9]', '', m.group(1))
-        base = stem[:m.end()] + (tail.group('ch') or '')
+        edition = tail.group('ch') or ''
+        base = stem[:m.end()] + edition
+        if 'LTX' in edition:
+            code_key += ':LTX' + (':C' if edition.strip('-. ') != 'LTX' else '')
         if tail.group('letter'):
             return (code_key, 'LETTER', ord(tail.group('letter')) - 64, base)
         if tail.group('dnum'):
@@ -1735,6 +2015,7 @@ def _safe_download_path(path, *, allow_sorted=False):
     path = str(path or '').replace('\\', '/').strip()
     if not path:
         return ''
+    path = re.sub(r'/{2,}', '/', path)
     # qBittorrent reports host/container paths like /video while JavMaster mounts the same root as /downloads.
     if path.startswith('/video/') or path == '/video':
         path = '/downloads' + path[len('/video'):]
@@ -1744,6 +2025,12 @@ def _safe_download_path(path, *, allow_sorted=False):
         path = '/downloads' + path[len('/data'):]
     if not (path == '/downloads' or path.startswith('/downloads/')):
         raise ValueError(f'只允许刮削下载挂载目录内的文件，当前路径: {path}')
+    # No '.'/'..' segments or other non-canonical forms: a string prefix check
+    # alone lets '/downloads/../app/data' escape the download root.
+    if '\x00' in path or any(seg in ('.', '..') for seg in path.split('/')):
+        raise ValueError(f'路径包含 . 或 .. 段，已拒绝: {path}')
+    if posixpath.normpath(path) != (path.rstrip('/') or '/'):
+        raise ValueError(f'路径不是规范形式，已拒绝: {path}')
     blocked = ['/.part']
     if not allow_sorted:
         blocked += ['/JAV_Sorted/', '/MDC_Failed/', '/toBeSorted/', '/Chinese_Sorted/']
@@ -1781,25 +2068,68 @@ def _media_candidates_from_gopeed(detail):
     return candidates
 
 
-async def _task_detail_for_scrape(task_id):
-    client = await selected_download_client()
-    task_id = str(task_id or '')
-    if not task_id:
-        raise ValueError('missing task id')
+QB_INCOMPLETE_STATES = frozenset({
+    'checkingUP', 'checkingDL', 'checkingResumeData', 'moving', 'metaDL', 'forcedMetaDL',
+    'allocating', 'error', 'missingFiles', 'downloading', 'stalledDL', 'queuedDL', 'forcedDL',
+})
+
+
+def _ensure_task_complete(client, detail):
+    """Refuse running/paused/checking tasks before any file is touched."""
+    detail = detail if isinstance(detail, dict) else {}
     if client == 'gopeed':
-        detail = (await gopeed_api(f"tasks/{quote(task_id, safe='')}")).get('data', {})
-        return client, detail
+        status = str(detail.get('status') or '')
+        if status != 'done':
+            raise ValueError(f'任务尚未下载完成，拒绝刮削: 状态 {status or "未知"}')
+        return
     if client == 'qbittorrent':
+        try:
+            progress = float(detail.get('progress'))
+        except (TypeError, ValueError):
+            progress = 0.0
+        try:
+            amount_left = int(detail.get('amount_left'))
+        except (TypeError, ValueError):
+            amount_left = -1
+        state = str(detail.get('state') or '')
+        if progress < 1 or amount_left != 0 or state in QB_INCOMPLETE_STATES:
+            raise ValueError(f'任务尚未下载完成，拒绝刮削: 状态 {state or "未知"}，进度 {progress * 100:.1f}%，剩余 {amount_left}')
+        return
+    if client == 'aria2':
+        status = str(detail.get('status') or '')
+        if status != 'complete':
+            raise ValueError(f'任务尚未下载完成，拒绝刮削: 状态 {status or "未知"}')
+        return
+    raise ValueError('不支持当前下载器')
+
+
+async def _task_detail_for_scrape(task_id, require_complete=True):
+    client = await selected_download_client()
+    if not str(task_id or '').strip():
+        raise ValueError('missing task id')
+    task_id = validate_task_id(client, task_id)
+    detail = None
+    if client == 'gopeed':
+        res = await gopeed_api(f"tasks/{quote(task_id, safe='')}")
+        data = res.get('data') if isinstance(res, dict) else None
+        if isinstance(data, dict) and data:
+            detail = data
+    elif client == 'qbittorrent':
         rows = await qbittorrent_api('torrents/info', data={'hashes': task_id})
         if isinstance(rows, list):
             for row in rows:
-                if str(row.get('hash') or '').lower() == task_id.lower():
-                    return client, row
-    if client == 'aria2':
-        detail = await aria2_rpc('aria2.tellStatus', [task_id, ARIA2_TASK_KEYS])
-        if isinstance(detail, dict) and not detail.get('error'):
-            return client, detail
-    raise ValueError('找不到任务或不支持当前下载器')
+                if isinstance(row, dict) and str(row.get('hash') or '').lower() == task_id.lower():
+                    detail = row
+                    break
+    elif client == 'aria2':
+        res = await aria2_rpc('aria2.tellStatus', [task_id, ARIA2_TASK_KEYS])
+        if isinstance(res, dict) and not res.get('error'):
+            detail = res
+    if detail is None:
+        raise ValueError('找不到任务或不支持当前下载器')
+    if require_complete:
+        _ensure_task_complete(client, detail)
+    return client, detail
 
 
 def _verify_scrape_result(scraper_result, source_path, output_path, source_paths=None):
@@ -1839,10 +2169,19 @@ async def scrape_completed_task(task_id, output_path=None):
     large_videos = selection['videos']
     source_path = large_videos[0]['path']
     source_paths = [v['path'] for v in large_videos]
+    scrape_options = {'members': layout['members']}
+    if settings.get('title_translation_target'):
+        scrape_options['title_translation_target'] = settings['title_translation_target']
+        provider = settings['title_translation_provider']
+        scrape_options['title_translation_provider'] = provider
+        if provider in title_providers.KEY_FIELDS:
+            raw = await load_json(SETTINGS_FILE, {})
+            scrape_options['translation_key'] = raw.get(title_providers.KEY_FIELDS[provider], '') if isinstance(raw, dict) else ''
+            if provider == 'azure':
+                scrape_options['translation_region'] = settings['azure_translate_region']
     if selection['mode'] == 'multi_part':
-        scraper_result = await scrape_single_movie(source_path, output_path, parts=source_paths, code_source=selection['base'] or None)
-    else:
-        scraper_result = await scrape_single_movie(source_path, output_path)
+        scrape_options.update(parts=source_paths, code_source=selection['base'] or None)
+    scraper_result = await scrape_single_movie(source_path, output_path, **scrape_options)
     await asyncio.to_thread(_verify_scrape_result, scraper_result, source_path, output_path, source_paths)
     # Everything not selected is at most (1 - ratio) of the task; never delete
     # a leftover larger than that share.
@@ -2038,7 +2377,45 @@ async def wait_for_download_task(code, timeout=30, interval=2):
         await asyncio.sleep(interval)
 
 
+class InvalidPushLink(ValueError):
+    """A push request whose link/infohash is not on the whitelist."""
+
+
+_PUSH_INFOHASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})$")
+_PUSH_TORRENT_RE = re.compile(r"^https://sukebei\.nyaa\.si/download/\d+\.torrent$")
+_PUSH_LINK_MAX_LEN = 8192
+
+
+def validate_push_link(link, infohash=None):
+    """Whitelist for links handed to a downloader.
+
+    Accepted: magnet links carrying ``xt=urn:btih:<40 hex | 32 base32>`` and
+    ``https://sukebei.nyaa.si/download/<digits>.torrent``. An infohash, when
+    given, must be 40 hex or 32 base32 characters. Raises InvalidPushLink
+    (a ValueError) otherwise; returns the stripped link.
+    """
+    if not isinstance(link, str):
+        raise InvalidPushLink("推送链接无效：只允许 magnet 链接或 sukebei.nyaa.si 种子链接")
+    link = link.strip()
+    if not link or len(link) > _PUSH_LINK_MAX_LEN or re.search(r"[\x00-\x1f\x7f]", link):
+        raise InvalidPushLink("推送链接无效：只允许 magnet 链接或 sukebei.nyaa.si 种子链接")
+    if infohash not in (None, "") and not _PUSH_INFOHASH_RE.fullmatch(str(infohash).strip()):
+        raise InvalidPushLink("infohash 无效：必须是 40 位十六进制或 32 位 base32")
+    if _PUSH_TORRENT_RE.fullmatch(link):
+        return link
+    if link[:8].lower() == "magnet:?":
+        params = parse_qs(link[8:], keep_blank_values=True)
+        for xt in params.get("xt", []):
+            m = re.fullmatch(r"urn:btih:([0-9A-Za-z]+)", xt.strip(), re.I)
+            if m and _PUSH_INFOHASH_RE.fullmatch(m.group(1)):
+                return link
+        raise InvalidPushLink("magnet 链接无效：缺少有效的 xt=urn:btih:<40 位十六进制或 32 位 base32>")
+    raise InvalidPushLink("推送链接无效：只允许 magnet 链接或 https://sukebei.nyaa.si/download/<id>.torrent")
+
+
 async def push_resource_to_downloader(link, code=None, download_client=None, infohash=None):
+    # Reject anything off the whitelist before talking to a downloader.
+    link = validate_push_link(link, infohash)
     client = await selected_download_client(download_client)
     result = {"client": client, "pushed": None, "task_found": False, "task": None, "removed_code": False}
     created_id = None
@@ -2194,8 +2571,8 @@ def scheduler_now():
 def scheduler_due(settings, state, prefix):
     """Return True when a configured scheduler prefix is due.
 
-    Shared by the Web GUI background loop and Discord bot so the settings page is
-    the single source of truth for scheduled checks.
+    Shared by the Web GUI background loop and schedulers.py (independent of
+    the Discord bot) so the settings page is the single source of truth.
     """
     if not settings.get(f"{prefix}_enabled"):
         return False
@@ -2256,8 +2633,8 @@ async def watchlist_with_resource_state():
     return [{"code": c, **state.get("codes", {}).get(c, {})} for c in codes]
 
 
-async def get_actress_watchlist():
-    data = await load_json(ACTRESS_WATCHLIST_FILE, [])
+def _normalize_actress_items(data):
+    """str -> dict, setdefault aliases/latest_seen; drops malformed entries."""
     normalized = []
     if not isinstance(data, list):
         return normalized
@@ -2269,7 +2646,32 @@ async def get_actress_watchlist():
     return normalized
 
 
+async def get_actress_watchlist():
+    data = await load_json(ACTRESS_WATCHLIST_FILE, [])
+    return _normalize_actress_items(data)
+
+
+async def mutate_actress_watchlist(fn):
+    """Read-modify-write the actress watchlist under the shared JSON lock.
+
+    ``fn(items)`` is a SYNC function that mutates the freshly loaded,
+    normalised list in place; its return value is returned. Use this instead
+    of get_actress_watchlist() + save_actress_watchlist() so a slow caller can
+    never overwrite changes made in between.
+    """
+    box = {}
+
+    def _apply(data):
+        items = _normalize_actress_items(data)
+        box["result"] = fn(items)
+        return items
+
+    await update_json(ACTRESS_WATCHLIST_FILE, [], _apply)
+    return box.get("result")
+
+
 async def save_actress_watchlist(items):
+    """Compatibility: whole-list save. Prefer mutate_actress_watchlist()."""
     await save_json(ACTRESS_WATCHLIST_FILE, items)
 
 
@@ -2318,8 +2720,15 @@ async def refresh_actress_works(delay_seconds=3):
         now = int(time.time())
         item["refresh_order"] = idx + 1
         item["last_refresh_started"] = now
+        rename_to = None
         try:
-            canonical, works, matched_query, warning = await fetch_actress_works(item.get("name", ""), limit=50, known_codes=[w.get("code") for w in (item.get("last_works") or []) if isinstance(w, dict)][:8])
+            fetched = await fetch_actress_works(item.get("name", ""), limit=50, known_codes=[w.get("code") for w in (item.get("last_works") or []) if isinstance(w, dict)][:8])
+            canonical, works, matched_query, warning = fetched
+            # JavLibrary is the authoritative actress-name database: follow
+            # its star name when it differs from the watchlist name.
+            star = str(getattr(fetched, "javlibrary_star", None) or "").strip()
+            if star and not warning and not _same_actress_name(star, item.get("name")):
+                rename_to = star
             if warning or not works:
                 item["last_checked"] = int(time.time())
                 item["last_error"] = warning or "No works"
@@ -2350,14 +2759,30 @@ async def refresh_actress_works(delay_seconds=3):
         # Persist after every actress so the page can reflect refresh order and
         # highlights. Merge this one actress into the *current* file so actresses
         # added/removed/marked seen during a long refresh are not overwritten.
-        await _merge_actress_item(item, include_new_work=bool(updates and updates[-1].get("name") == item.get("name") and updates[-1].get("_saved") is not True))
+        include_new_work = bool(updates and updates[-1].get("name") == item.get("name") and updates[-1].get("_saved") is not True)
+        old_name = item.get("name")
+        renamed = None
+        if rename_to:
+            renamed = await _merge_actress_item(item, include_new_work=include_new_work, rename_to=rename_to)
+        else:
+            await _merge_actress_item(item, include_new_work=include_new_work)
         new_updates = [u for u in updates if u.get("_saved") is not True]
         for u in new_updates:
             u["_saved"] = True
+        if renamed:
+            item["name"] = renamed
+            for u in updates:
+                if u.get("name") == old_name:
+                    u["name"] = renamed
 
-        def _apply_state(state, new_updates=new_updates):
+        def _apply_state(state, new_updates=new_updates, old_name=old_name, renamed=renamed):
             if not isinstance(state, dict):
                 state = {}
+            if renamed:
+                # Existing update badges must follow the renamed watchlist item.
+                for u in state.get("actress_updates") or []:
+                    if isinstance(u, dict) and _same_actress_name(u.get("name"), old_name):
+                        u["name"] = renamed
             if new_updates:
                 clean = [{k: v for k, v in u.items() if k != "_saved"} for u in new_updates]
                 state["actress_updates"] = (clean + (state.get("actress_updates") or []))[:50]
@@ -2378,12 +2803,44 @@ _ACTRESS_REFRESH_FIELDS = ("refresh_order", "last_refresh_started", "last_checke
 _ACTRESS_NEW_WORK_FIELDS = ("has_new_work", "new_work_ts", "new_work_title", "new_work_date")
 
 
-async def _merge_actress_item(refreshed, include_new_work=False):
+def _rename_actress_item(items, current, new_name):
+    """Rename ``current`` to ``new_name`` (old name kept in aliases).
+
+    Skipped (returns False) when another item already uses that name, either
+    as its name or as an alias, so two entries never claim one actress.
+    """
+    old_name = current.get("name")
+    for other in items:
+        if other is current:
+            continue
+        if isinstance(other, str):
+            other = {"name": other}
+        if not isinstance(other, dict):
+            continue
+        names = [other.get("name")] + list(other.get("aliases") or [])
+        if any(_same_actress_name(n, new_name) for n in names if n):
+            print(f"ℹ️ actress rename skipped: {old_name!r} -> {new_name!r} (already used by {other.get('name')!r})")
+            return False
+    aliases = current.get("aliases") if isinstance(current.get("aliases"), list) else []
+    for name in (old_name, new_name):
+        if name and name not in aliases:
+            aliases.append(name)
+    current["aliases"] = aliases
+    current["name"] = new_name
+    print(f"ℹ️ actress renamed to JavLibrary name: {old_name!r} -> {new_name!r}")
+    return True
+
+
+async def _merge_actress_item(refreshed, include_new_work=False, rename_to=None):
     """Write refresh results for one actress into the current watchlist file.
 
     New-work badges are copied only when *this* refresh found the new work, so
     a badge the user cleared during a long refresh is not resurrected.
+    ``rename_to`` (the JavLibrary star name) renames the item on the fresh
+    data; returns the new name when it was applied, else None.
     """
+    box = {}
+
     def _apply(data):
         items = data if isinstance(data, list) else []
         for current in items:
@@ -2395,10 +2852,13 @@ async def _merge_actress_item(refreshed, include_new_work=False):
                         current[key] = refreshed[key]
                     elif key == "last_error":
                         current.pop(key, None)
+                if rename_to and _rename_actress_item(items, current, rename_to):
+                    box["renamed"] = rename_to
                 break
         # Actress removed meanwhile: do not resurrect it.
         return items
     await update_json(ACTRESS_WATCHLIST_FILE, [], _apply)
+    return box.get("renamed")
 
 
 async def scheduler_mark_run(prefix):
@@ -2435,8 +2895,50 @@ def filter_actress_works(works, since="", count=5):
     return works[: max(1, min(int(count or 5), 50))]
 
 
-JUNK_PROTECTED_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".gif")
+# Never junk: subtitles, metadata and artwork.
+JUNK_PROTECTED_EXTS = tuple(sorted(SUBTITLE_EXTENSIONS)) + (".nfo", ".jpg", ".jpeg", ".png", ".webp", ".gif")
+# Anything that may be a video is only junk relative to the task's selected main video(s).
+JUNK_VIDEO_EXTENSIONS = frozenset(MEDIA_EXTENSIONS | {
+    '.m2ts', '.mts', '.m4v', '.mpg', '.mpeg', '.vob', '.3gp', '.divx', '.asf', '.f4v', '.ogv', '.mpe', '.m2v', '.dat',
+})
 JUNK_MAX_BYTES = 400 * 1024 ** 2
+
+
+def _junk_candidates_for_layout(layout):
+    """Junk inside one completed task's exact member list (sync; filesystem only).
+
+    Videos count only when select_main_videos() succeeds for the task, the
+    video is not selected, and it is smaller than the unselected share
+    (total - selected + 1, the same rule post-scrape cleanup uses) and
+    JUNK_MAX_BYTES. If selection refuses, no video is a candidate.
+    """
+    try:
+        selection = select_main_videos(layout)
+    except ValueError:
+        selection = None
+    selected = {str(v['path']) for v in (selection or {}).get('videos') or []}
+    keep_min = None
+    if selection:
+        keep_min = max(1, int(selection['total_bytes']) - int(selection['selected_bytes']) + 1)
+    out = []
+    for member in layout.get('members') or []:
+        item = Path(member)
+        try:
+            st = os.lstat(item)
+        except OSError:
+            continue
+        lower = item.name.lower()
+        if not stat.S_ISREG(st.st_mode) or _is_temp_download_name(lower) or lower.endswith(JUNK_PROTECTED_EXTS):
+            continue
+        if os.path.lexists(str(item) + '.aria2'):
+            continue
+        if st.st_size >= JUNK_MAX_BYTES:
+            continue
+        if item.suffix.lower() in JUNK_VIDEO_EXTENSIONS:
+            if selection is None or str(item) in selected or st.st_size >= keep_min:
+                continue
+        out.append(str(item))
+    return out
 
 
 async def find_cleanup_candidates():
@@ -2453,38 +2955,32 @@ async def find_cleanup_candidates():
         detail = task
         if client == "gopeed" and task.get("id"):
             full = await gopeed_api(f"tasks/{quote(str(task['id']), safe='')}")
-            detail = full.get("data") or task if isinstance(full, dict) else task
+            data = full.get("data") if isinstance(full, dict) else None
+            detail = data if isinstance(data, dict) and data else task
         if not classify_task_media(detail, client).get("jav_scrape_eligible"):
             continue
         try:
+            _ensure_task_complete(client, detail)
             layout = await _task_layout_for_scrape(client, detail)
         except Exception:
             continue
-        def _scan(members=layout["members"]):
-            out = []
-            for member in members:
-                item = Path(member)
-                try:
-                    st = os.lstat(item)
-                except OSError:
-                    continue
-                lower = item.name.lower()
-                if not stat.S_ISREG(st.st_mode) or _is_temp_download_name(lower) or lower.endswith(JUNK_PROTECTED_EXTS):
-                    continue
-                if st.st_size >= JUNK_MAX_BYTES:
-                    continue
-                out.append(str(item))
-            return out
-        found.extend(await asyncio.to_thread(_scan))
+        found.extend(await asyncio.to_thread(_junk_candidates_for_layout, layout))
     return sorted(set(found))
 
 
 async def clean_junk_files(paths=None):
-    """Delete junk candidates. ``paths`` (from a confirmed preview) is re-checked
-    against a fresh candidate list so a stale confirmation cannot delete
-    anything that is no longer junk."""
+    """Delete confirmed junk candidates.
+
+    ``paths`` (the list the user confirmed from a preview) is required and is
+    re-checked against a fresh candidate list, so a stale confirmation cannot
+    delete anything that is no longer junk.
+    """
+    if paths is None:
+        raise ValueError("请先预览并确认要删除的文件")
+    if isinstance(paths, (str, bytes)):
+        paths = [paths]
     candidates = set(await find_cleanup_candidates())
-    targets = [p for p in (paths if paths is not None else candidates) if p in candidates]
+    targets = [p for p in paths if p in candidates]
     def _clean():
         deleted = []
         for p in targets:

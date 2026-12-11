@@ -44,8 +44,8 @@ async def main():
         assert (dest_dir / "SONE-573.mp4").read_bytes() == b"video"
         assert (dest_dir / "SONE-573.nfo").exists()
         assert not (dest_dir / "movie.nfo").exists()
-        assert (dest_dir / "poster.jpg").read_bytes() == b"jpg"
-        assert (dest_dir / "thumb.jpg").read_bytes() == b"jpg"
+        assert (dest_dir / "SONE-573-poster.jpg").read_bytes() == b"jpg"
+        assert (dest_dir / "SONE-573-thumb.jpg").read_bytes() == b"jpg"
         assert (dest_dir / "extrafanart").is_dir()
         assert not (out_dir / "SONE-573").exists()
 

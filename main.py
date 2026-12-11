@@ -3,6 +3,7 @@ import asyncio
 import uvicorn
 
 import app_core
+import schedulers
 from web import app
 
 
@@ -65,8 +66,20 @@ async def start_optional_discord_bot():
             pass
 
 
+async def start_schedulers():
+    """Scheduled jobs run independently of the Discord bot (which only
+    broadcasts their reports); a scheduler failure never stops the Web UI."""
+    try:
+        await schedulers.run_schedulers()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        print(f"❌ Schedulers stopped ({exc!r}); Web GUI keeps running.")
+        await _idle_forever()
+
+
 async def main():
-    await asyncio.gather(start_optional_discord_bot(), start_web())
+    await asyncio.gather(start_optional_discord_bot(), start_schedulers(), start_web())
 
 
 if __name__ == "__main__":

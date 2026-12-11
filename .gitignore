@@ -25,3 +25,10 @@ __pycache__/
 # Local private notes/config
 discordbotCONFIG.txt
 docs/plans/
+
+# Actor-folder merge logs / NFO backups (tools/merge_actor_folders.py)
+actor_merge_*
+
+# Corrupt-state backups / atomic-write temp files
+*.corrupt-*
+*.tmp

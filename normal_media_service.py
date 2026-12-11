@@ -5,6 +5,7 @@ completion and file identity. Confirmed apply moves sources only after verificat
 """
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import os
@@ -65,6 +66,24 @@ def _filename(value):
     return text
 
 
+def _error_text(response):
+    if isinstance(response, dict):
+        return str(response.get('error') or response.get('message') or response.get('msg') or response)[:200]
+    return type(response).__name__ + ': ' + str(response)[:200]
+
+
+def _clean_os_errors(func):
+    """Public entry points: filesystem errors become ValueError (clean HTTP 400)."""
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except OSError as exc:
+            raise ValueError('读取任务文件失败: ' + (f'{exc.strerror}: {exc.filename}' if exc.strerror and exc.filename else str(exc) or type(exc).__name__)) from exc
+    return wrapper
+
+
+@_clean_os_errors
 async def load_task(core, task_id):
     client = await core.selected_download_client()
     tasks = await core.list_tasks('done', client)
@@ -83,12 +102,23 @@ async def load_task(core, task_id):
             raise ValueError('任务尚未下载完成')
         base = str(detail.get('save_path') or '').rstrip('/')
         content = str(detail.get('content_path') or '').rstrip('/')
-        boundary = map_source(content or base + '/' + _filename(name))
+        if not base:
+            raise ValueError('qBittorrent 没有返回保存路径，拒绝猜测源路径')
+        if not content or content == base:
+            # Multi-file torrent saved without a subfolder: it owns no folder,
+            # so every member is authorised as an exact file below.
+            boundary = None
+        else:
+            boundary = map_source(content)
         # Multi-file torrents report their root folder; single-file torrents
         # (or a no-subfolder layout, where content_path == save_path) own none.
-        if base and content.startswith(base + '/') and boundary.is_dir() and not boundary.is_symlink():
+        if boundary is not None and content.startswith(base + '/') and boundary.is_dir() and not boundary.is_symlink():
             task_root = boundary
         records = await core.qbittorrent_api('torrents/files', data={'hash': _identity(detail)})
+        if not isinstance(records, list):
+            raise ValueError('qBittorrent 文件列表查询失败: ' + _error_text(records))
+        if any(not isinstance(f, dict) for f in records):
+            raise ValueError('qBittorrent 返回了无效的文件列表')
         for f in records:
             if f.get('priority', 1) == 0:
                 continue
@@ -99,21 +129,30 @@ async def load_task(core, task_id):
             raise ValueError('Aria2 任务尚未完成')
         name = ((detail.get('bittorrent') or {}).get('info') or {}).get('name') or name
         boundary = None
-        for f in detail.get('files') or []:
+        files = detail.get('files') or []
+        if not isinstance(files, list) or any(not isinstance(f, dict) for f in files):
+            raise ValueError('Aria2 返回了无效的文件列表')
+        for f in files:
             if str(f.get('selected', 'true')).lower() == 'false':
                 continue
             entries.append((f.get('path'), int(f.get('length', 0)), int(f.get('completedLength', 0)) >= int(f.get('length', 0))))
     elif client == 'gopeed':
         from urllib.parse import quote
         response = await core.gopeed_api('tasks/' + quote(_identity(detail), safe=''))
+        if not isinstance(response, dict) or not isinstance(response.get('data') or {}, dict):
+            raise ValueError('Gopeed 任务详情查询失败: ' + _error_text(response))
         full = response.get('data') or {}
         if full.get('status') != 'done':
             raise ValueError('Gopeed 任务当前未完成，请刷新后重试')
         meta = full.get('meta') or {}
         opts, res = meta.get('opts') or {}, meta.get('res') or {}
         name = str(full.get('name') or res.get('name') or name)
-        base = str(opts.get('path') or '/downloads').rstrip('/')
+        base = str(opts.get('path') or '').rstrip('/')
+        if not base:
+            raise ValueError('Gopeed 没有返回任务保存路径 (opts.path)，拒绝猜测源路径')
         records = res.get('files') or []
+        if not isinstance(records, list) or any(not isinstance(f, dict) for f in records):
+            raise ValueError('Gopeed 返回了无效的文件清单')
         if not records:
             raise ValueError('Gopeed 没有返回可信文件清单，拒绝猜测源路径')
         # Gopeed resource name is the torrent folder; File.path is a directory,
@@ -267,12 +306,34 @@ async def metadata_search(core, title, kind, year):
 
 
 def _same_provider(a, b):
-    left = {str(k).lower(): str(v) for k, v in (a or {}).items()}
-    right = {str(k).lower(): str(v) for k, v in (b or {}).items()}
-    # TMDB is the canonical identity; other matching IDs cannot override a conflict.
-    if left.get('tmdb') and right.get('tmdb'):
-        return left['tmdb'] == right['tmdb']
-    return bool(set(left) & set(right)) and all(left[k] == right[k] for k in set(left) & set(right))
+    # One identity rule for planner and service: TMDB alone decides when both
+    # sides have it (other differing IDs only warn); otherwise all common IDs.
+    import normal_media
+    return normal_media.provider_match(a, b)[0]
+
+
+# Jellyfin's container path of a Shows library -> this container's path. Same
+# host directory, different mount names (Jellyfin /shows, qBittorrent /show).
+LIBRARY_SHOWS_MAP = {prefix: root for prefix, root in SOURCE_MAP.items() if root == '/shows'}
+
+
+def map_library_path(value, output_root):
+    """Map a Jellyfin Series folder to a container path strictly inside the
+    configured shows output root; None (refused) for anything else."""
+    raw = str(value or '').replace('\\', '/').rstrip('/')
+    parts = PurePosixPath(raw)
+    if not raw.startswith('/') or '..' in parts.parts or '.' in parts.parts or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        return None
+    for prefix in sorted(LIBRARY_SHOWS_MAP, key=len, reverse=True):
+        if raw == prefix or raw.startswith(prefix + '/'):
+            mapped = PurePosixPath(LIBRARY_SHOWS_MAP[prefix]) / parts.relative_to(prefix)
+            break
+    else:
+        return None
+    root = PurePosixPath(str(output_root))
+    if mapped == root or not mapped.is_relative_to(root):
+        return None
+    return str(mapped)
 
 
 async def _paged_items(core, endpoint, params):
@@ -286,35 +347,58 @@ async def _paged_items(core, endpoint, params):
     return rows
 
 
-async def metadata_details(core, selected, kind):
+async def metadata_details(core, selected, kind, output_root=None):
     # Refresh by provider ID after a user selection, never take a text search's
     # first result as an implicit match.
+    import normal_media
     results = await _remote_metadata(core, {'ProviderIds': selected['ProviderIds']}, kind)
     matched = next((r for r in results if _same_provider(r['ProviderIds'], selected['ProviderIds'])), None)
     if not matched:
         raise ValueError('选定的元数据身份无法确认，请重新搜索')
     if kind == 'tv':
+        warnings, paths, skipped = [], set(), 0
         try:
-            series = await _paged_items(core, '/Items', {'Recursive': 'true', 'IncludeItemTypes': 'Series', 'Fields': 'ProviderIds', 'EnableUserData': 'false', 'EnableImages': 'false'})
+            series = await _paged_items(core, '/Items', {'Recursive': 'true', 'IncludeItemTypes': 'Series', 'Fields': 'ProviderIds,Path', 'EnableUserData': 'false', 'EnableImages': 'false'})
+            rows = [row for row in series if isinstance(row, dict) and _same_provider(row.get('ProviderIds'), matched['ProviderIds'])]
+            for row in rows:
+                ok, conflicts = normal_media.provider_match(row.get('ProviderIds'), matched['ProviderIds'])
+                if ok and conflicts:
+                    warnings.append('Jellyfin 剧集 TMDB ID 一致但 ' + '/'.join(conflicts) + ' ID 不同，按 TMDB 匹配')
+                if output_root is not None and row.get('Path'):
+                    mapped = map_library_path(row['Path'], output_root)
+                    if mapped is None:
+                        warnings.append('Jellyfin 剧集目录不在剧集输出目录内，未复用: ' + str(row['Path'])[:300])
+                    else:
+                        paths.add(mapped)
             episodes = {}
-            for row in series:
-                if not _same_provider(row.get('ProviderIds'), matched['ProviderIds']):
-                    continue
+            for row in rows:
                 from urllib.parse import quote
                 endpoint = '/Shows/' + quote(str(row['Id']), safe='') + '/Episodes'
                 for ep in await _paged_items(core, endpoint, {'Fields': 'ProviderIds,Overview', 'EnableUserData': 'false', 'EnableImages': 'false'}):
-                    if not isinstance(ep.get('ParentIndexNumber'), int) or not isinstance(ep.get('IndexNumber'), int):
+                    if not isinstance(ep, dict) or not isinstance(ep.get('ParentIndexNumber'), int) or not isinstance(ep.get('IndexNumber'), int):
                         continue
-                    key = (ep['ParentIndexNumber'], ep['IndexNumber'])
-                    episodes.setdefault(key, {k: ep.get(k) for k in ('Name', 'Overview', 'ProductionYear', 'PremiereDate', 'ParentIndexNumber', 'IndexNumber', 'ProviderIds')})
+                    # Per-episode sanitising: one long CJK title or odd
+                    # provider ID in any library episode never fails preview.
+                    clean = normal_media.sanitize_episode_metadata(ep)
+                    if clean is None:
+                        skipped += 1
+                        continue
+                    episodes.setdefault((clean['ParentIndexNumber'], clean['IndexNumber']), clean)
             matched['Episodes'] = [episodes[k] for k in sorted(episodes)]
         except (ValueError, KeyError, TypeError):
             matched['Episodes'] = []
+        if skipped:
+            warnings.append(f'已跳过 {skipped} 条季/集号超出范围的库分集元数据')
+        if paths:
+            matched['SeriesPaths'] = sorted(paths)
         if not matched.get('Episodes'):
-            matched['Warnings'] = ['当前库没有匹配分集元数据；本次生成剧集资料及季集号，分集标题/简介交由 Jellyfin 后续补全。']
+            warnings.append('当前库没有匹配分集元数据；本次生成剧集资料及季集号，分集标题/简介交由 Jellyfin 后续补全。')
+        if warnings:
+            matched['Warnings'] = warnings
     return matched
 
 
+@_clean_os_errors
 async def search(core, task_id, query=None, kind='auto', year=None):
     import normal_media
     _prune()
@@ -347,6 +431,7 @@ def _output_root(settings, kind):
     return str(path)
 
 
+@_clean_os_errors
 async def preview(core, task_id, search_token, index):
     item = _token(SEARCHES, search_token, task_id)
     if not isinstance(index, int) or index < 0 or index >= len(item['candidates']):
@@ -355,13 +440,17 @@ async def preview(core, task_id, search_token, index):
     settings = await core.get_settings()
     output = _output_root(settings, item['kind'])
     import normal_media
-    metadata = await metadata_details(core, copy.deepcopy(item['candidates'][index]), item['kind'])
+    metadata = await metadata_details(core, copy.deepcopy(item['candidates'][index]), item['kind'], output_root=output)
     plan = await asyncio.to_thread(normal_media.build_plan, context['files'], metadata, item['kind'], output, context['source_roots'],
                                    task_root=context.get('task_root'))
     token = secrets.token_urlsafe(24)
     PREVIEWS[token] = {'context': context, 'plan': plan, 'metadata': metadata, 'output': output,
                        'kind': item['kind'], 'created': time.monotonic()}
-    return {**plan, 'preview_token': token, 'operation': 'move', 'source_preserved': False, 'source_removed_after_verification': True}
+    # Service-side metadata warnings are shown, never stored in the plan
+    # (move_plan compares a freshly rebuilt plan with the stored one).
+    extra = [str(w) for w in (metadata.get('Warnings') or [])] if isinstance(metadata, dict) else []
+    shown = {**plan, 'warnings': list(plan.get('warnings') or []) + extra} if extra else dict(plan)
+    return {**shown, 'preview_token': token, 'operation': 'move', 'source_preserved': False, 'source_removed_after_verification': True}
 
 
 async def _poster(url):
@@ -486,6 +575,19 @@ async def _downloader_after_failure(core, context, result):
     return result
 
 
+def _downloader_after_success(context, paused, record_removed):
+    """Success: sources are gone, so the task is never resumed. Tell the UI
+    whether it is still paused and that resuming would re-download."""
+    if record_removed:
+        return {'paused_for_move': bool(paused), 'kept_paused': False,
+                'reason': '影片已移动，下载任务记录已清除（未删除文件）'}
+    if context.get('client') == 'qbittorrent':
+        return {'paused_for_move': bool(paused), 'kept_paused': True,
+                'reason': '源文件已移入媒体库，下载任务保持暂停；不要继续/恢复该任务，否则 qBittorrent 会重新下载缺失文件。可在下载器中仅删除任务记录（不删除文件）。'}
+    return {'paused_for_move': False, 'kept_paused': False,
+            'reason': '源文件已移入媒体库；不要重新开始该下载任务，否则下载器会重新下载缺失文件。可仅删除任务记录（不删除文件）。'}
+
+
 async def _run(core, item, job_id, key):
     result = None
     paused = False
@@ -509,6 +611,7 @@ async def _run(core, item, job_id, key):
                 result.setdefault('warnings', []).append('影片已移动，但下载任务记录未清除: ' + str(exc))
         if not poster:
             result.setdefault('warnings', []).append('封面未下载；已保留元数据，Jellyfin 可按 Provider ID 后续补全。')
+        result['downloader_task'] = _downloader_after_success(item['context'], paused, result['task_record_removed'])
         JOBS[job_id].update(status='done', result=result)
     except Exception as exc:
         partial = getattr(exc, 'result', None) or result

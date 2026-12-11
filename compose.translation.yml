@@ -1,0 +1,93 @@
+# Standalone optional project; no JavMaster services or host ports are defined here.
+name: javmaster-translation
+x-engine: &engine
+  image: libretranslate/libretranslate@sha256:ebb53bc483dba812ada3544e64ed47a3ead042cd48bd50f00c10dd079a7e0401
+  platform: linux/amd64
+  cpus: 2.0
+  mem_limit: 2g
+  memswap_limit: 2g
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+  restart: 'no'
+
+services:
+  prepare-models:
+    <<: *engine
+    profiles: [model-setup]
+    network_mode: bridge
+    volumes: ['models:/home/libretranslate']
+    entrypoint: [/app/venv/bin/python, -c]
+    command:
+      - |
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from urllib.request import Request, urlopen
+        import shutil
+        from argostranslate import package
+        home = Path.home()
+        marker = home / '.jm-models-r1-ready'
+        marker.unlink(missing_ok=True)
+        # This image's Argos fork overrides the upstream MiniSBD cache path.
+        sbd = package.settings.data_dir / 'minisbd'
+        sbd.mkdir(parents=True, exist_ok=True)
+        argos = 'https://argos-net.com/v1/'
+        mini = 'https://github.com/LibreTranslate/MiniSBD/releases/download/v0.0.1/'
+        pins = [
+            (argos, 'translate-ja_en-1_1.argosmodel', 117155716, '623e3477959a815eb0a5ef53e09079ae8f1f9d3bbcd230473baf28c03fb83335'),
+            (argos, 'translate-en_zh-1_9.argosmodel', 70743021, '433e7c4f034d87fbe2353161e05f18646d7999452f801a4e1f0378522b9850ab'),
+            (mini, 'ja.onnx', 698618, '5ef874606b0afe24cc799b737ba1d9c09259e80ddee7646fc557a8f9e0e1017c'),
+            (mini, 'en.onnx', 188043, '6fa9f3a3b201687bd43e329b2b0736789efc97b37883b5b759b31988dca9f353'),
+        ]
+        with TemporaryDirectory() as work:
+            for base, name, size, expected in pins:
+                path = Path(work) / name
+                digest = sha256()
+                request = Request(base + name, headers={'User-Agent': 'JavMaster-optional-model-installer/1.0'})
+                with urlopen(request, timeout=60) as response, path.open('wb') as output:
+                    while chunk := response.read(1024 * 1024):
+                        output.write(chunk)
+                        digest.update(chunk)
+                if digest.hexdigest() != expected or path.stat().st_size != size:
+                    raise SystemExit('Integrity check failed: ' + name)
+                if name.endswith('.argosmodel'):
+                    package.install_from_path(path)
+                else:
+                    shutil.copyfile(path, sbd / name)
+                print('Verified and installed:', name, size, expected, flush=True)
+                path.unlink()
+        if {(p.from_code, p.to_code) for p in package.get_installed_packages()} != {('ja','en'), ('en','zh')}:
+            raise SystemExit('Unexpected package set: use a fresh dedicated model volume')
+        marker.touch()
+
+  jm-translator:
+    <<: *engine
+    profiles: [translation]
+    networks: [private]
+    volumes: ['models:/home/libretranslate:ro']
+    environment:
+      ARGOS_INTER_THREADS: '1'
+      ARGOS_INTRA_THREADS: '2'
+      LT_THREADS: '1'
+      LT_HOST: 0.0.0.0
+      LT_LOAD_ONLY: ja,en,zh
+      LT_CHAR_LIMIT: '4000'
+      LT_BATCH_LIMIT: '1'
+      LT_DISABLE_FILES_TRANSLATION: 'true'
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        test -f /home/libretranslate/.jm-models-r1-ready || { echo 'Run prepare-models first' >&2; exit 1; }
+        exec ./scripts/entrypoint.sh
+    healthcheck:
+      test: [CMD, /app/venv/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/languages', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  models: {}
+networks:
+  private:
+    internal: true
