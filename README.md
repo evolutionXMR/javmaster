@@ -1,16 +1,49 @@
-# JavMaster / JAV 管理助手
+<h1 align="center">JavMaster</h1>
+<p align="center"><strong>自托管的 JAV 媒体管理台 · 从追踪新作到整理入库</strong><br>Track releases, manage downloads and organize your library on your own server.</p>
+<p align="center">
+  <a href="#gallery">界面预览 / Screenshots</a> · <a href="#start-cn">快速部署</a> · <a href="#english">English</a> · <a href="#start-en">Quick start</a> · <a href="#support-cn">支持项目</a>
+</p>
 
-[中文](#中文) | [English](#english)
+[![JavMaster 馆藏总览 · Library dashboard](assets/ui/home.png)](assets/ui/home.png)
 
----
+<p align="center"><b>Gopeed · qBittorrent · Aria2</b>　 /　 Jellyfin　 /　 Discord　 /　 Docker Compose</p>
 
 <a id="中文"></a>
 
 ## 中文
 
-JavMaster 是一个自托管的 FastAPI + Discord.py JAV 管理面板，用来管理番号关注列表、女优 / 演员新作检查、Sukebei 资源搜索、下载器任务，以及下载完成后的影片刮削整理。它可以只作为 Web GUI 运行，也可以在同一个容器里同时运行 Discord Bot。
+关注番号或演员，定时检查新资源。选好版本后，直接推送到下载器；任务完成后，从同一页面生成 NFO、保存封面并整理文件。只用 Web 端就能完成整个流程，也可以启用 Discord Bot 接收报告。
 
 > **法律 / 成人内容提示：** 本项目不包含、不托管、也不分发任何媒体文件。请仅用于合法的个人自动化，并遵守你所在地区适用的法律、版权规则和平台政策。
+
+<a id="gallery"></a>
+
+### 界面预览 · Screenshots
+
+点击截图查看原图。页面使用演示数据与原创插画。
+
+Click any screenshot for the full view. Names, tasks and artwork are illustrative.
+
+| 01　榜单 · Charts | 02　演员新作 · New releases |
+| :--- | :--- |
+| [![榜单与 Jellyfin 状态](assets/ui/wanted.png)](assets/ui/wanted.png) | [![演员关注与新作](assets/ui/actresses.png)](assets/ui/actresses.png) |
+| 区分已关注、已入库和下载中的作品。 | 按日期筛选新作，直接加入番号列表。 |
+| **03　资源筛选 · Search** | **04　下载进度 · Transfers** |
+| [![按大小与做种数比较资源](assets/ui/codes.png)](assets/ui/codes.png) | [![任务进度与速度](assets/ui/downloads.png)](assets/ui/downloads.png) |
+| 比较文件大小和做种人数，选择要推送的版本。 | 查看进度、速度和连接数，暂停或恢复任务。 |
+| **05　完成与刮削 · Import** | **06　自动检查 · Schedules** |
+| [![下载完成后的分类刮削入口](assets/ui/done.png)](assets/ui/done.png) | [![Discord 与自动检查设置](assets/ui/settings.png)](assets/ui/settings.png) |
+| JAV 和普通影视使用不同的刮削入口。 | 分别安排资源搜索和新作检查，按需开启 Discord。 |
+
+<details>
+<summary>登录页 · Sign in</summary>
+
+[![电影倒计时登录页](assets/ui/login.png)](assets/ui/login.png)
+
+</details>
+
+<details>
+<summary><b>完整功能与榜单启用条件</b></summary>
 
 ### 功能特性
 
@@ -26,34 +59,9 @@ JavMaster 是一个自托管的 FastAPI + Discord.py JAV 管理面板，用来�
 - 下载后清理工具：保护 `.part` 未完成文件，并排除 `JAV_Sorted`、`toBeSorted`、`Chinese_Sorted` 等已整理 / 中间目录。
 - Docker Compose 部署，支持 `data` 与 `downloads` 持久化挂载。
 
+</details>
 
-### 界面预览 / 宣传图
-
-JavMaster 提供暗色系 Web 控制台与 Discord Bot 自动化通知，把“关注 → 搜索 → 推送下载 → 下载管理 → 刮削整理”的流程集中到一个自托管面板里。
-
-<p>
-  <img src="assets/mainpage.png" alt="JavMaster 主页仪表盘" width="860">
-</p>
-
-- **统一仪表盘**：显示当前下载器状态、下载任务数量、番号关注数量、女优关注数量，以及最新资源更新提示。
-- **番号资源监控**：批量维护番号列表，一键搜索 Sukebei 资源，按大小、做种 / 下载人数筛选后直接推送到下载器。
-- **女优 / 演员新作追踪**：维护女优关注列表，查看最新作品、封面、发布日期，并可一键加入番号监控。
-- **下载任务管理**：在 Web 页面查看进度、速度、Peers 和状态，支持暂停、恢复、删除，以及下载完成后的刮削入口。
-- **Discord 自动报告**：Bot 可定时输出番号检查报告，把找到的资源和推送结果直接发到 Discord。
-- **登录保护与自托管部署**：适合部署在 NAS / 家庭服务器上，通过反向代理或内网访问。
-
-<p>
-  <img src="assets/codemonitorpage.png" alt="番号资源搜索与推送页面" width="48%">
-  <img src="assets/actressMonitorPage.png" alt="女优新作监控页面" width="48%">
-</p>
-<p>
-  <img src="assets/downloadpage.png" alt="下载任务管理页面" width="48%">
-  <img src="assets/discord.png" alt="Discord 自动番号检查报告" width="48%">
-</p>
-<p>
-  <img src="assets/login.png" alt="JavMaster 登录页面" width="48%">
-</p>
-
+<a id="support-cn"></a>
 
 ### 求赞助
 
@@ -183,10 +191,12 @@ NFO 关键字段示例：
 - 移动前停止/确认下载器已停止，原路径不能继续做种；开启原有“刮削成功后移除任务”设置时，成功后仅删除下载器任务记录，不调用删除数据。否则记录保持停止状态，可手动清空。已有旧版刮削生成的副本不会自动回收。
 - 后台任务可在弹窗内查看结果；关闭弹窗不取消已启动操作。服务重启会清除内存中的搜索/预览和任务状态，需重新预览。
 
+<a id="start-cn"></a>
+
 ### Docker Compose 快速开始
 
 ```bash
-git clone <your-repo-url> javmaster
+git clone https://github.com/evolutionXMR/javmaster.git javmaster
 cd javmaster
 cp .env.example .env
 # 编辑 .env：WEB_PASSWORD、下载器设置、可选 Discord token/channel
@@ -284,7 +294,9 @@ python3 tests/test_jav_scraper_contract.py
 
 ## English
 
-JavMaster is a self-hosted FastAPI + Discord.py control panel for managing JAV code watchlists, actress/actor release checks, Sukebei resource searches, downloader tasks, and post-download movie scraping. It can run as a web-only app or together with a Discord bot in one container.
+Follow a code or performer, compare releases on Sukebei and send your pick to a downloader. When the transfer finishes, generate NFO files and artwork and move the files into your library. The web app runs on its own; Discord reports are optional.
+
+[Open the screenshot gallery](#gallery) · [Docker Compose quick start](#start-en) · [Support the project](#support-en)
 
 > **Legal / adult-content notice:** this project does not include, host, or distribute media files. Use it only for lawful personal automation and follow the laws, copyright rules, and platform policies that apply in your region.
 
@@ -302,34 +314,7 @@ JavMaster is a self-hosted FastAPI + Discord.py control panel for managing JAV c
 - Cleanup helper that protects `.part` files and excludes sorted/intermediate folders such as `JAV_Sorted`, `toBeSorted` and `Chinese_Sorted`.
 - Docker Compose deployment with persistent `data` and `downloads` volumes.
 
-
-### Screenshots / Promo
-
-JavMaster combines a dark Web control panel with Discord bot automation, bringing the full flow — watchlist, search, push to downloader, task management, and post-download scraping — into one self-hosted dashboard.
-
-<p>
-  <img src="assets/mainpage.png" alt="JavMaster dashboard" width="860">
-</p>
-
-- **Unified dashboard:** see downloader health, running download count, watched codes, watched actresses/actors, and resource update alerts at a glance.
-- **Code resource monitoring:** maintain a code watchlist, search Sukebei results, filter by size and seed/leech counts, then push resources directly to the selected downloader.
-- **Actress / actor release tracking:** follow performers, view new releases with covers and dates, and add works to the code watchlist in one click.
-- **Download task management:** track progress, speed, peers, and status from the Web UI, with pause/resume/delete controls and a scraping entry point for completed tasks.
-- **Discord auto reports:** the bot can publish scheduled code-check reports and resource-push results directly to Discord.
-- **Login-protected self-hosting:** designed for NAS / home-server deployment behind LAN access or a reverse proxy.
-
-<p>
-  <img src="assets/codemonitorpage.png" alt="Code resource search and push page" width="48%">
-  <img src="assets/actressMonitorPage.png" alt="Actress release monitoring page" width="48%">
-</p>
-<p>
-  <img src="assets/downloadpage.png" alt="Download task management page" width="48%">
-  <img src="assets/discord.png" alt="Discord automatic code-check report" width="48%">
-</p>
-<p>
-  <img src="assets/login.png" alt="JavMaster login page" width="48%">
-</p>
-
+<a id="support-en"></a>
 
 ### Support / Sponsorship
 
@@ -449,10 +434,12 @@ Completed ordinary-media tasks have a separate **Media scrape** action, independ
 - Stop/verify the downloader before moving; the old path can no longer seed. The existing remove-task-after-scrape setting removes only the downloader record after success, never data. Otherwise the stopped record remains for manual clearing. No automatic deduplication of copies created by the old behavior.
 - Jobs run in the background; closing the dialog does not cancel them. Search/preview/job state is in memory; after a service restart, generate a fresh preview.
 
+<a id="start-en"></a>
+
 ### Quick start with Docker Compose
 
 ```bash
-git clone <your-repo-url> javmaster
+git clone https://github.com/evolutionXMR/javmaster.git javmaster
 cd javmaster
 cp .env.example .env
 # Edit .env: WEB_PASSWORD, downloader settings, optional Discord token/channel
